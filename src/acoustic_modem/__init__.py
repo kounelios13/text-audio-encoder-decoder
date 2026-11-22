@@ -1,6 +1,17 @@
 """Offline laptop-to-laptop acoustic text communicator (v2)."""
 
 from .crypto import DecryptionError, decrypt_bytes, encrypt_bytes
+from .dsp import (
+    DSPError,
+    SyncResult,
+    apply_bandpass,
+    decode_audio_buffer,
+    demodulate_bytes,
+    design_bandpass,
+    detect_chirp,
+    generate_chirp,
+    modulate_frame,
+)
 from .framing import (
     FLAG_COMPRESSED,
     FLAG_ENCRYPTED,
@@ -41,4 +52,13 @@ __all__ = [
     "deinterleave",
     "encode_frame",
     "interleave",
+    "DSPError",
+    "SyncResult",
+    "apply_bandpass",
+    "decode_audio_buffer",
+    "demodulate_bytes",
+    "design_bandpass",
+    "detect_chirp",
+    "generate_chirp",
+    "modulate_frame",
 ]

@@ -13,7 +13,7 @@ class AudioProfile:
     name: str
     sample_rate: int
     modulation: ModulationType
-    frequencies: tuple[float, ...]
+    frequencies: tuple[tuple[float, ...], ...]
     bandpass_hz: tuple[float, float]
     chirp_hz: tuple[float, float]
     chirp_duration_s: float
@@ -29,8 +29,10 @@ class AudioProfile:
         if len(self.frequencies) != expected_tones:
             raise ValueError(
                 f"Profile '{self.name}' ({self.modulation}) requires "
-                f"{expected_tones} frequencies, got {len(self.frequencies)}"
+                f"{expected_tones} symbol tone sets, got {len(self.frequencies)}"
             )
+        if any(len(tones) == 0 for tones in self.frequencies):
+            raise ValueError("Each symbol must define at least one frequency")
         if self.rs_body_nsym <= 0 or self.rs_body_nsym % 2 != 0:
             raise ValueError("rs_body_nsym must be a positive even integer")
         if self.interleave_depth < 1:
@@ -52,7 +54,13 @@ PROFILES: dict[str, AudioProfile] = {
         name="audible-robust",
         sample_rate=48000,
         modulation="4fsk",
-        frequencies=(1200.0, 1800.0, 2400.0, 3000.0),
+        # Dual-tone frequency diversity (1100 Hz split) defeats room multipath notches
+        frequencies=(
+            (1150.0, 2250.0),
+            (1400.0, 2500.0),
+            (1650.0, 2750.0),
+            (1900.0, 3000.0),
+        ),
         bandpass_hz=(1000.0, 3200.0),
         chirp_hz=(1100.0, 3100.0),
         chirp_duration_s=0.25,
@@ -67,7 +75,12 @@ PROFILES: dict[str, AudioProfile] = {
         name="audible-fast",
         sample_rate=48000,
         modulation="4fsk",
-        frequencies=(1500.0, 2500.0, 3500.0, 4500.0),
+        frequencies=(
+            (1500.0, 3000.0),
+            (1850.0, 3350.0),
+            (2200.0, 3700.0),
+            (2550.0, 4050.0),
+        ),
         bandpass_hz=(1300.0, 4700.0),
         chirp_hz=(1400.0, 4600.0),
         chirp_duration_s=0.20,
@@ -82,7 +95,10 @@ PROFILES: dict[str, AudioProfile] = {
         name="ultrasonic",
         sample_rate=48000,
         modulation="2fsk",
-        frequencies=(17500.0, 19000.0),
+        frequencies=(
+            (17400.0, 18400.0),
+            (17900.0, 18900.0),
+        ),
         bandpass_hz=(17000.0, 19500.0),
         chirp_hz=(17200.0, 19300.0),
         chirp_duration_s=0.25,

@@ -2,7 +2,7 @@
 
 An offline text-to-audio communication tool. This repository contains:
 
-- **v2 (`src/acoustic_modem/`)** — *In progress (Phase 1 complete)*: A cross-platform (Linux & Windows 10/11) laptop-to-laptop acoustic communicator designed for noisy rooms (2–5+ m), with configurable audible/ultrasonic profiles, Reed-Solomon FEC, burst-error interleaving, and optional AES-256-GCM passphrase encryption.
+- **v2 (`src/acoustic_modem/`)** — *In progress (Phases 1 & 2 complete)*: A cross-platform (Linux & Windows 10/11) laptop-to-laptop acoustic communicator designed for noisy rooms (2–5+ m), with configurable dual-tone audible/ultrasonic profiles, chirp synchronization, Reed-Solomon FEC, burst-error interleaving, and optional AES-256-GCM passphrase encryption.
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
@@ -11,7 +11,7 @@ An offline text-to-audio communication tool. This repository contains:
 
 ### Requirements
 - Python 3.10+
-- On **Linux**, install PortAudio for real-time audio (needed in Phase 3+):
+- On **Linux**, install PortAudio for real-time audio (used in Phase 3+):
   ```bash
   sudo apt install libportaudio2
   ```
@@ -33,21 +33,21 @@ pip install -e ".[dev]"
 
 ---
 
-## v2 Phase 1 — Implemented Components
+## v2 Implemented Components
 
-Phase 1 implements the link, framing, FEC, and encryption layer (`src/acoustic_modem/`):
+### Phase 1 — Profiles, Framing, FEC & Encryption
 
-### Audio Profiles (`acoustic_modem.profiles`)
+#### Audio Profiles (`acoustic_modem.profiles`)
 
-All profiles target `48,000 Hz` mono float32 (native rate on Windows WASAPI and Linux PipeWire/PulseAudio).
+All profiles target `48,000 Hz` mono float32 (native rate on Windows WASAPI and Linux PipeWire/PulseAudio) and use **2x dual-tone frequency diversity** (each symbol transmits two widely-spaced orthogonal tones to defeat room multipath comb-filtering notches).
 
-| Profile | Modulation | Frequencies | Symbol + Guard | RS Parity (`nsym`) | Interleave Depth | Intended Use |
+| Profile | Modulation | Symbol Tone Pairs (Hz) | Symbol + Guard | RS Parity (`nsym`) | Interleave Depth | Intended Use |
 | --- | --- | --- | --- | --- | --- | --- |
-| `audible-robust` *(default)* | 4-FSK (2 bits/sym) | `1200, 1800, 2400, 3000 Hz` | `60 ms + 20 ms` | `64` (corrects 32 B/block) | `8` | Noisy rooms, 2–5+ m |
-| `audible-fast` | 4-FSK (2 bits/sym) | `1500, 2500, 3500, 4500 Hz` | `30 ms + 10 ms` | `32` (corrects 16 B/block) | `4` | Quiet / close range |
-| `ultrasonic` | 2-FSK (1 bit/sym) | `17500, 19000 Hz` | `60 ms + 20 ms` | `64` (corrects 32 B/block) | `8` | Near-inaudible, short range |
+| `audible-robust` *(default)* | Dual-tone 4-FSK | `(1150, 2250)`, `(1400, 2500)`, `(1650, 2750)`, `(1900, 3000)` | `60 ms + 20 ms` | `64` (corrects 32 B/block) | `8` | Noisy rooms, 2–5+ m |
+| `audible-fast` | Dual-tone 4-FSK | `(1500, 3000)`, `(1850, 3350)`, `(2200, 3700)`, `(2550, 4050)` | `30 ms + 10 ms` | `32` (corrects 16 B/block) | `4` | Quiet / close range |
+| `ultrasonic` | Dual-tone 2-FSK | `(17400, 18400)`, `(17900, 18900)` | `60 ms + 20 ms` | `64` (corrects 32 B/block) | `8` | Near-inaudible, short range |
 
-### Frame Format & Error Correction (`acoustic_modem.framing`)
+#### Frame Format & Error Correction (`acoustic_modem.framing`)
 
 ```text
 +-----------------------------------+------------------------------------------+
@@ -62,28 +62,42 @@ All profiles target `48,000 Hz` mono float32 (native rate on Windows WASAPI and 
 - **Balanced multi-block Reed-Solomon FEC:** Splits payloads spanning multiple 255-byte RS codewords evenly across blocks (zero extra overhead) and applies zero-padding matrix byte interleaving so burst noise is spread across codewords.
 - **Header protection:** The 4-byte header has 6 RS parity bytes (recovers up to 3 corrupted header bytes).
 
-### Optional Encryption (`acoustic_modem.crypto`)
+#### Optional Encryption (`acoustic_modem.crypto`)
 
 - **Cipher:** AES-256-GCM (12-byte random nonce, 16-byte authentication tag).
 - **KDF:** `scrypt` (`salt`: 16 random bytes, `n=16384`, `r=8`, `p=1`).
 - **Wire layout:** `salt (16 B) || nonce (12 B) || ciphertext + tag`.
 
-### Python API Usage (Phase 1)
+---
+
+### Phase 2 — Physical-Layer DSP Engine (`acoustic_modem.dsp`)
+
+- **Frontend Bandpass Filter:** Causal 4th-order Butterworth bandpass (`design_bandpass`, `apply_bandpass`) matched to the active profile.
+- **Chirp Synchronization:** Linear FM up-chirp (`generate_chirp`) detected via normalized FFT matched filtering with the Hilbert analytic envelope (`detect_chirp`), making sync invariant to gain/AGC, carrier phase shifts, and fractional-sample delays.
+- **Dual-Tone FSK Modulator & Demodulator:** `modulate_frame` / `demodulate_bytes` / `decode_audio_buffer` with guard intervals, reverb-tail leading-edge trimming, and periodic ±1 ms clock-drift timing tracking.
+- **Channel Simulation (`tests/test_channel_sim.py`):** Verified against AWGN (`0–10 dB` SNR), pink noise, `±100 ppm` clock drift, `150 ms` burst-noise claps, and `pyroomacoustics` 3D rooms (`2 m` moderate, `4.5 m` reverberant `rt60=0.55 s` at `3 dB` SNR, and `1 m` `audible-fast`/`ultrasonic`).
+
+### Python API Usage (Phases 1 & 2)
 
 ```python
-from acoustic_modem import decode_frame, encode_frame, get_profile
+from acoustic_modem import (
+    decode_audio_buffer,
+    encode_frame,
+    get_profile,
+    modulate_frame,
+)
 
 profile = get_profile("audible-robust")
 
-# Encode (with optional passphrase encryption)
+# Encode & modulate into a 48 kHz float32 audio waveform
 frame = encode_frame("Meet at 18:00", profile, passphrase="shared-secret")
+waveform = modulate_frame(frame, profile)
 
-# Decode
-msg = decode_frame(frame, profile, passphrase="shared-secret")
+# Demodulate & decode back into verified text
+msg, sync = decode_audio_buffer(waveform, profile, passphrase="shared-secret")
 print(msg.text)                   # "Meet at 18:00"
-print(msg.encrypted)              # True
-print(msg.compressed)             # False
-print(msg.body_errors_corrected)  # 0
+print(sync.snr_db)                # Sync SNR in dB
+print(msg.body_errors_corrected)  # RS-corrected byte count
 ```
 
 ### Running Tests
@@ -95,6 +109,7 @@ pytest -v
 ### Roadmap Docs
 - [phase1.md](phase1.md) — v2 architecture, Phase 1 specification, and single-device testing strategies.
 - [phase2.md](phase2.md) — Phase 2 DSP engine & `pyroomacoustics` noisy-room simulation blueprint.
+- [phase3.md](phase3.md) — Phase 3 cross-platform audio I/O, streaming listener, and message storage blueprint.
 
 ---
 
