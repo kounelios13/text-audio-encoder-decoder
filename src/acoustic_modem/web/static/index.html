@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Acoustic Modem v2</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Acoustic Modem <span class="badge">v2</span></h1>
+      <p class="subtitle">Offline Text-to-Audio Communicator</p>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="listen" role="tab" aria-selected="true">Listen &amp; Inbox</button>
+      <button class="tab" data-tab="send" role="tab" aria-selected="false">Send</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- LISTEN & INBOX TAB -->
+    <section id="tab-listen" class="panel active">
+      <div class="card">
+        <div class="card-header">
+          <h2>Microphone Receiver</h2>
+          <span id="listen-state" class="pill pill-idle">IDLE</span>
+        </div>
+
+        <div class="form-row">
+          <label>
+            Audio Profile
+            <select id="listen-profile"></select>
+          </label>
+          <label>
+            Passphrase (optional)
+            <input id="listen-passphrase" type="password" placeholder="Leave blank for plaintext" autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="form-row">
+          <label>
+            Microphone Input
+            <select id="listen-device">
+              <option value="">System Default Microphone</option>
+            </select>
+          </label>
+          <div class="device-refresh-wrap">
+            <button id="btn-refresh-devices-listen" type="button" class="btn btn-secondary btn-sm">Refresh Devices</button>
+          </div>
+        </div>
+
+        <div class="listen-controls">
+          <button id="btn-listen" class="btn btn-primary btn-lg">Start Listening</button>
+          <label class="checkbox-inline">
+            <input id="listen-save" type="checkbox" checked />
+            Auto-save to inbox
+          </label>
+        </div>
+
+        <div class="meter-wrap">
+          <div class="meter-label">
+            <span>Mic Level</span>
+            <span id="mic-dbfs">-120.0 dBFS</span>
+          </div>
+          <div class="meter-track">
+            <div id="mic-meter-fill" class="meter-fill"></div>
+          </div>
+        </div>
+
+        <div id="listen-log" class="status-log" aria-live="polite"></div>
+
+        <div class="divider"></div>
+
+        <div class="wav-upload-row">
+          <label class="btn btn-secondary file-btn">
+            Decode WAV File
+            <input id="wav-upload-input" type="file" accept=".wav,audio/wav" hidden />
+          </label>
+          <span id="wav-upload-status" class="muted">Upload a recorded .wav file to decode offline.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Received Messages</h2>
+          <div class="actions">
+            <button id="btn-refresh-inbox" class="btn btn-secondary btn-sm">Refresh</button>
+            <a href="/api/messages/export?format=txt" class="btn btn-secondary btn-sm">Export TXT</a>
+            <a href="/api/messages/export?format=jsonl" class="btn btn-secondary btn-sm">Export JSONL</a>
+          </div>
+        </div>
+        <div id="inbox-list" class="inbox-list">
+          <p class="muted">No messages received yet.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- SEND TAB -->
+    <section id="tab-send" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Transmit Message</h2>
+          <span id="byte-counter" class="pill pill-idle">0 / 1024 B</span>
+        </div>
+
+        <div class="form-row">
+          <label>
+            Audio Profile
+            <select id="send-profile"></select>
+          </label>
+          <label>
+            Passphrase (optional)
+            <input id="send-passphrase" type="password" placeholder="Optional AES-256-GCM encryption" autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="form-row">
+          <label>
+            Speaker Output
+            <select id="send-device">
+              <option value="">System Default Speaker</option>
+            </select>
+          </label>
+          <div class="device-refresh-wrap">
+            <button id="btn-refresh-devices-send" type="button" class="btn btn-secondary btn-sm">Refresh Devices</button>
+          </div>
+        </div>
+
+        <label class="full-width">
+          Message Text
+          <textarea id="send-text" rows="5" placeholder="Type your message here or load a .txt file below..."></textarea>
+        </label>
+
+        <div class="send-toolbar">
+          <label class="btn btn-secondary file-btn">
+            Load .txt File
+            <input id="send-file-input" type="file" accept=".txt,text/plain" hidden />
+          </label>
+          <div class="actions">
+            <button id="btn-download-wav" class="btn btn-secondary">Download WAV</button>
+            <button id="btn-play-audio" class="btn btn-primary">Play Audio</button>
+          </div>
+        </div>
+
+        <p id="send-status" class="muted send-status"></p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -220,6 +220,41 @@ def _cmd_decode_wav(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_web(args: argparse.Namespace) -> int:
+    try:
+        import uvicorn
+        from .web import create_app, ensure_self_signed_cert, get_lan_ip
+    except ImportError as exc:
+        raise AudioIOError(
+            "Web dependencies not installed. Run 'pip install -e \".[web]\"'."
+        ) from exc
+
+    app = create_app(save_dir=args.save_dir)
+    scheme = "https" if args.https else "http"
+    ssl_kwargs: dict[str, str] = {}
+
+    if args.https:
+        cert_dir = Path(args.cert_dir).expanduser()
+        cert_path, key_path = ensure_self_signed_cert(cert_dir)
+        ssl_kwargs["ssl_certfile"] = str(cert_path)
+        ssl_kwargs["ssl_keyfile"] = str(key_path)
+        print(f"TLS certificate: {cert_path}")
+
+    print(f"Acoustic Modem v2 Web App (inbox: {Path(args.save_dir).resolve()})")
+    print(f"  Local URL : {scheme}://127.0.0.1:{args.port}")
+    lan_ip = get_lan_ip()
+    if args.host in ("0.0.0.0", "::") and lan_ip:
+        print(f"  LAN URL   : {scheme}://{lan_ip}:{args.port}")
+        if not args.https:
+            print(
+                "  Note: Browsers require --https for microphone access on LAN IPs."
+            )
+    print("Press Ctrl+C to stop.\n")
+
+    uvicorn.run(app, host=args.host, port=args.port, **ssl_kwargs)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     profile_choices = sorted(PROFILES)
     parser = argparse.ArgumentParser(
@@ -319,6 +354,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Chirp sync correlation threshold (default: 0.16)",
     )
 
+    # web
+    p_web = sub.add_parser("web", help="Launch the local-network web application")
+    p_web.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind address (use 0.0.0.0 for LAN access, default: 127.0.0.1)",
+    )
+    p_web.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port to listen on (default: 8000)",
+    )
+    p_web.add_argument(
+        "--https",
+        action="store_true",
+        help="Serve HTTPS with an auto-generated self-signed cert (needed for LAN mic)",
+    )
+    p_web.add_argument(
+        "--cert-dir",
+        default="~/.acoustic_modem/certs",
+        help="Directory for auto-generated TLS cert/key (default: ~/.acoustic_modem/certs)",
+    )
+    p_web.add_argument(
+        "--save-dir",
+        default="./inbox",
+        help="Inbox directory shared with CLI (default: ./inbox)",
+    )
+
     return parser
 
 
@@ -337,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_encode_wav(args)
         if args.command == "decode-wav":
             return _cmd_decode_wav(args)
+        if args.command == "web":
+            return _cmd_web(args)
     except (
         ValueError,
         FileNotFoundError,

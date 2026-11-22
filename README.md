@@ -2,7 +2,7 @@
 
 An offline laptop-to-laptop text-to-audio communication tool for **Linux** and **Windows 10/11**, engineered for noisy rooms (2–5+ m).
 
-- **v2 (`src/acoustic_modem/`)** — *Core v2 complete (Phases 1–4)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, balanced multi-block Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox auto-save, and full CLI.
+- **v2 (`src/acoustic_modem/`)** — *Phases 1–5 complete*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, balanced multi-block Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox auto-save, full CLI, and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
@@ -23,12 +23,12 @@ An offline laptop-to-laptop text-to-audio communication tool for **Linux** and *
 # Linux / macOS
 python3 -m venv venv
 source venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,web]"
 
 # Windows (PowerShell)
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install -e ".[dev,web]"
 ```
 
 ---
@@ -65,6 +65,18 @@ acoustic-modem encode-wav "Hello world" -o message.wav --profile audible-robust 
 # Decode WAV back to text (supports mono/stereo and auto-resampling)
 acoustic-modem decode-wav message.wav --profile audible-robust -p "secret" -o decoded.txt --save-dir ./inbox
 ```
+
+### 5. Local-Network Web App (Phone & Laptop Browser UI)
+```bash
+# Localhost (plain HTTP)
+acoustic-modem web
+
+# Local network with microphone access (auto-generates self-signed TLS cert)
+acoustic-modem web --host 0.0.0.0 --port 8443 --https --save-dir ./inbox
+```
+Open the printed URL on your laptop or phone to access the 2-tab UI:
+- **Listen & Inbox:** Start/Stop browser microphone listening, live dBFS level bar & sync/FEC log, WAV upload decode, and shared `./inbox` viewer + TXT/JSONL export.
+- **Send:** Type text or load a `.txt` file, play encoded audio over the browser speaker, or download a `.wav` file.
 
 ---
 
@@ -127,6 +139,8 @@ Includes unit tests for crypto, framing/FEC, CLI, streaming receiver, WAV resamp
 - [phase2.md](phase2.md) — Phase 2 DSP engine & `pyroomacoustics` room simulation.
 - [phase3.md](phase3.md) — Phase 3 audio I/O, streaming receiver & storage.
 - [phase4.md](phase4.md) — Phase 4 CLI application & verification.
+- [phase5.md](phase5.md) — Phase 5 local-network web app blueprint.
+- [testing.md](testing.md) — Single-device, virtual loopback, WAV, and web testing commands.
 
 ---
 

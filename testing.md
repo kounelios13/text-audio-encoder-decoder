@@ -97,7 +97,25 @@ acoustic-modem decode-wav message.wav --profile audible-robust --passphrase "tes
 
 ---
 
-## 5. Audio Tips for Best Range (2–5+ m)
+## 5. Local-Network Web App Testing (Browser / Phone ↔ Laptop)
+
+### Localhost (Single Machine)
+```bash
+acoustic-modem web --save-dir ./inbox
+```
+Open `http://127.0.0.1:8000` in your browser. Click **Start Listening** on the **Listen & Inbox** tab, then send a message from a second terminal (`acoustic-modem send ...`) or from the **Send** tab.
+
+### LAN / Phone Testing (HTTPS Required for Browser Mic)
+```bash
+acoustic-modem web --host 0.0.0.0 --port 8443 --https --save-dir ./inbox
+```
+1. Open the printed `https://<your-lan-ip>:8443` URL on your phone or second laptop.
+2. Accept the one-time self-signed certificate browser warning so the browser enables microphone access (`getUserMedia`).
+3. Click **Start Listening** on one device and **Send → Play Audio** (or `acoustic-modem send`) on the other.
+
+---
+
+## 6. Audio Tips for Best Range (2–5+ m)
 
 - **Windows 11:** Go to **Settings → System → Sound → Microphone → Audio Enhancements** and turn it **Off** (Voice Clarity / noise suppression can filter out FSK tones).
 - **Linux:** Disable PipeWire/PulseAudio echo-cancellation or noise-suppression filters on the active mic if SNR looks low.

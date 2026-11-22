@@ -266,10 +266,10 @@ class StreamingReceiver:
                         self._buf = self._buf[-self._listen_overlap :]
                     break
 
-                # Ensure the chirp peak is not sitting right on the trailing edge of the
-                # buffer (which happens when a chirp has only partially arrived). Wait
-                # for at least 50 ms after the chirp end before locking onto the peak.
-                edge_margin = int(round(0.05 * self.profile.sample_rate))
+                # Ensure the full chirp has arrived so a partial chirp entering the
+                # trailing edge of the buffer (especially after digital silence)
+                # cannot trigger prematurely ahead of the true global peak.
+                edge_margin = self._chirp_samples
                 if sync.chirp_start_sample + self._chirp_samples + edge_margin > len(self._buf):
                     break
 

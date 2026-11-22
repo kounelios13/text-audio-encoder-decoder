@@ -17,9 +17,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+web = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.29.0",
+    "python-multipart>=0.0.9",
+]
 dev = [
     "pytest>=7.4.0",
     "pyroomacoustics>=0.7.3",
+    "httpx>=0.27.0",
 ]
 
 [project.scripts]
@@ -27,6 +33,9 @@ acoustic-modem = "acoustic_modem.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"acoustic_modem.web" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

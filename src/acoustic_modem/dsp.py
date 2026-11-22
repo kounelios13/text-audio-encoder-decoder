@@ -114,7 +114,12 @@ def detect_chirp(
     csum[0] = 0.0
     np.cumsum(sq, out=csum[1:])
     window_energy = csum[chirp_len:] - csum[:-chirp_len]
-    valid_mask = window_energy > 1e-10
+    max_energy = float(np.max(window_energy)) if window_energy.size else 0.0
+    if max_energy <= 1e-10:
+        return None
+    # Ignore near-silent windows (< 1% of peak energy) so Hilbert tails from a
+    # nearby chirp cannot blow up env / local_norm over digital silence.
+    valid_mask = window_energy > max(1e-10, 0.01 * max_energy)
     local_norm = np.sqrt(np.maximum(window_energy, 1e-12))
 
     norm_env = np.zeros_like(env)
