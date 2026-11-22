@@ -1,5 +1,16 @@
 """Offline laptop-to-laptop acoustic text communicator (v2)."""
 
+from .audio_io import (
+    AudioDevice,
+    AudioIOError,
+    ReceiverEvent,
+    StreamingReceiver,
+    list_audio_devices,
+    listen_microphone,
+    play_audio,
+    read_wav,
+    write_wav,
+)
 from .crypto import DecryptionError, decrypt_bytes, encrypt_bytes
 from .dsp import (
     DSPError,
@@ -29,6 +40,7 @@ from .framing import (
     interleave,
 )
 from .profiles import DEFAULT_PROFILE, PROFILES, AudioProfile, get_profile
+from .storage import MessageStore, StoredMessage
 
 __all__ = [
     "AudioProfile",
@@ -61,4 +73,15 @@ __all__ = [
     "detect_chirp",
     "generate_chirp",
     "modulate_frame",
+    "AudioDevice",
+    "AudioIOError",
+    "ReceiverEvent",
+    "StreamingReceiver",
+    "list_audio_devices",
+    "listen_microphone",
+    "play_audio",
+    "read_wav",
+    "write_wav",
+    "MessageStore",
+    "StoredMessage",
 ]

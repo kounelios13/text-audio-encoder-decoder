@@ -2,7 +2,7 @@
 
 An offline text-to-audio communication tool. This repository contains:
 
-- **v2 (`src/acoustic_modem/`)** — *In progress (Phases 1 & 2 complete)*: A cross-platform (Linux & Windows 10/11) laptop-to-laptop acoustic communicator designed for noisy rooms (2–5+ m), with configurable dual-tone audible/ultrasonic profiles, chirp synchronization, Reed-Solomon FEC, burst-error interleaving, and optional AES-256-GCM passphrase encryption.
+- **v2 (`src/acoustic_modem/`)** — *In progress (Phases 1–3 complete)*: A cross-platform (Linux & Windows 10/11) laptop-to-laptop acoustic communicator designed for noisy rooms (2–5+ m), with configurable dual-tone audible/ultrasonic profiles, chirp synchronization, Reed-Solomon FEC, burst-error interleaving, optional AES-256-GCM passphrase encryption, streaming audio I/O, and inbox persistence.
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
@@ -77,7 +77,13 @@ All profiles target `48,000 Hz` mono float32 (native rate on Windows WASAPI and 
 - **Dual-Tone FSK Modulator & Demodulator:** `modulate_frame` / `demodulate_bytes` / `decode_audio_buffer` with guard intervals, reverb-tail leading-edge trimming, and periodic ±1 ms clock-drift timing tracking.
 - **Channel Simulation (`tests/test_channel_sim.py`):** Verified against AWGN (`0–10 dB` SNR), pink noise, `±100 ppm` clock drift, `150 ms` burst-noise claps, and `pyroomacoustics` 3D rooms (`2 m` moderate, `4.5 m` reverberant `rt60=0.55 s` at `3 dB` SNR, and `1 m` `audible-fast`/`ultrasonic`).
 
-### Python API Usage (Phases 1 & 2)
+### Phase 3 — Audio I/O, Streaming Receiver & Storage (`acoustic_modem.audio_io`, `acoustic_modem.storage`)
+
+- **Cross-Platform Audio I/O:** Lazy `sounddevice` wrapper (`list_audio_devices`, `play_audio`, `listen_microphone`) plus WAV file fallback (`write_wav`, `read_wav`) with automatic stereo-to-mono downmix and polyphase resampling.
+- **Continuous Streaming Receiver (`StreamingReceiver`):** Hardware-independent state machine (`LISTENING -> HEADER_WAIT -> BODY_WAIT`) with persistent causal Butterworth SOS filter state across chunk boundaries, rolling chirp sync, automatic error recovery, and live `last_rms_dbfs` level tracking.
+- **Inbox Persistence (`MessageStore`):** Automatically saves decoded messages with UTC timestamp, profile, SNR, encryption/compression flags, and FEC stats to `messages.jsonl` and human-readable `messages.txt`.
+
+### Python API Usage (Phases 1–3)
 
 ```python
 from acoustic_modem import (
@@ -107,9 +113,11 @@ pytest -v
 ```
 
 ### Roadmap Docs
+- [phases.md](phases.md) — Master 8-phase roadmap (Core v2 + Post-v2 expansions).
 - [phase1.md](phase1.md) — v2 architecture, Phase 1 specification, and single-device testing strategies.
 - [phase2.md](phase2.md) — Phase 2 DSP engine & `pyroomacoustics` noisy-room simulation blueprint.
 - [phase3.md](phase3.md) — Phase 3 cross-platform audio I/O, streaming listener, and message storage blueprint.
+- [phase4.md](phase4.md) — Phase 4 CLI application & real-world testing blueprint.
 
 ---
 
