@@ -1,2 +1,16 @@
+# Virtual environments
 venv/
+.venv/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Generated audio & local output
 *.wav
+decoded.txt
+inbox/
