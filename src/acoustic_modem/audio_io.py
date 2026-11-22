@@ -266,6 +266,13 @@ class StreamingReceiver:
                         self._buf = self._buf[-self._listen_overlap :]
                     break
 
+                # Ensure the chirp peak is not sitting right on the trailing edge of the
+                # buffer (which happens when a chirp has only partially arrived). Wait
+                # for at least 50 ms after the chirp end before locking onto the peak.
+                edge_margin = int(round(0.05 * self.profile.sample_rate))
+                if sync.chirp_start_sample + self._chirp_samples + edge_margin > len(self._buf):
+                    break
+
                 # Align buffer so chirp starts at index 0
                 shift = sync.chirp_start_sample
                 self._buf = self._buf[shift:]
@@ -378,8 +385,9 @@ def listen_microphone(
     device: int | str | None = None,
     stop_event: threading.Event | None = None,
     on_level: Callable[[float], None] | None = None,
-    blocksize: int = 2048,
+    blocksize: int = 0,
     sync_threshold: float = 0.16,
+    warmup_s: float = 0.25,
 ) -> None:
     """Continuously capture microphone audio and dispatch ReceiverEvents."""
     sd = _import_sounddevice()
@@ -389,6 +397,7 @@ def listen_microphone(
         passphrase=passphrase,
         sync_threshold=sync_threshold,
     )
+    warmup_remaining = int(round(warmup_s * profile.sample_rate))
 
     def _callback(indata, frames, time_info, status):  # noqa: ARG001
         audio_queue.put(indata[:, 0].copy())
@@ -400,6 +409,7 @@ def listen_microphone(
             dtype="float32",
             device=device,
             blocksize=blocksize,
+            latency="high",
             callback=_callback,
         ):
             while stop_event is None or not stop_event.is_set():
@@ -407,6 +417,12 @@ def listen_microphone(
                     chunk = audio_queue.get(timeout=0.1)
                 except queue.Empty:
                     continue
+                if warmup_remaining > 0:
+                    if len(chunk) <= warmup_remaining:
+                        warmup_remaining -= len(chunk)
+                        continue
+                    chunk = chunk[warmup_remaining:]
+                    warmup_remaining = 0
                 events = receiver.feed(chunk)
                 if on_level is not None:
                     on_level(receiver.last_rms_dbfs)
