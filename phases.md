@@ -17,8 +17,8 @@ This document tracks all phases of the **Acoustic Modem** project:
 | **Phase 3** | Core v2 | Cross-Platform Audio I/O (`sounddevice`), WAV Fallback, Streaming Receiver & Storage | **Completed** (47 tests) | [phase3.md](phase3.md) |
 | **Phase 4** | Core v2 | CLI (`send`, `listen`, `devices`, `encode-wav`, `decode-wav`) & Field Testing | **Completed** (50 tests) | [phase4.md](phase4.md) |
 | **Phase 5** | Post-v2 | Local-Network Web App (Receiver UI with Listen Button & Message Storage) | **Completed** (55 tests) | [phase5.md](phase5.md) |
-| **Phase 6** | Post-v2 | Multi-Packet Chunking & Arbitrary File Transfer (> 1 KB payloads) | **Next** | — |
-| **Phase 7** | Post-v2 | Interactive Two-Way Chat (Half-Duplex, Audio ACK/NACK & Auto-Retry) | Roadmap | — |
+| **Phase 6** | Post-v2 | Multi-Packet Chunking & Arbitrary File Transfer (> 1 KB payloads) | **Completed** (60 tests) | [phase6.md](phase6.md) |
+| **Phase 7** | Post-v2 | Interactive Two-Way Chat (Half-Duplex, Audio ACK/NACK & Auto-Retry) | **Next** | — |
 | **Phase 8** | Post-v2 | Rich Terminal UI (TUI with Live Audio Level, SNR & Message History) | Roadmap | — |
 
 ---
@@ -80,7 +80,7 @@ This document tracks all phases of the **Acoustic Modem** project:
   - Web inbox view backed by `MessageStore` (list, search, export received messages).
   - Note: Local HTTPS (self-signed cert or `localhost`) is required by browsers to grant microphone permission over LAN.
 
-### Phase 6 — Multi-Packet Chunking & Arbitrary File Transfer
+### Phase 6 — Multi-Packet Chunking & Arbitrary File Transfer *(Completed)*
 - **Goal:** Lift the 1 KB text limit to support larger text documents and arbitrary binary files.
 - **Key Components:**
   - Segmented packet header (`message_id`, `chunk_index`, `total_chunks`, optional filename/MIME metadata).

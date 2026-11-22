@@ -346,3 +346,33 @@ textarea {
   display: flex;
   align-items: flex-end;
 }
+
+.hidden {
+  display: none !important;
+}
+
+.progress-fill {
+  background: linear-gradient(90deg, #38bdf8, #22c55e);
+}
+
+.file-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 0.5rem;
+  padding: 0.55rem 0.8rem;
+  margin-bottom: 0.85rem;
+  font-size: 0.85rem;
+}
+
+.msg-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 0.35rem;
+}

@@ -15,8 +15,12 @@ from .audio_io import (
     write_wav,
 )
 from .crypto import DecryptionError
-from .dsp import DSPError, decode_audio_buffer, modulate_frame
-from .framing import FramingError, encode_frame
+from .dsp import DSPError, decode_audio_buffer, modulate_transfer
+from .framing import (
+    FramingError,
+    encode_file_transfer,
+    encode_text_transfer,
+)
 from .profiles import DEFAULT_PROFILE, PROFILES, get_profile
 from .storage import MessageStore
 
@@ -72,19 +76,43 @@ def _cmd_devices() -> int:
     return 0
 
 
+def _build_transfer_chunks(args: argparse.Namespace, profile) -> tuple[list[bytes], str]:
+    if args.text is not None and args.file is not None:
+        raise ValueError("Provide either inline text or --file, not both")
+    if args.text is None and args.file is None:
+        raise ValueError("Provide either inline text or --file")
+
+    if args.file is not None:
+        path = Path(args.file)
+        if not path.exists():
+            raise FileNotFoundError(f"Input file not found: {path}")
+        binary_flag = True if getattr(args, "binary", False) else None
+        chunks = encode_file_transfer(
+            path, profile, passphrase=args.passphrase, binary=binary_flag
+        )
+        desc = f"{path.name} ({path.stat().st_size} bytes)"
+        return chunks, desc
+
+    assert args.text is not None
+    chunks = encode_text_transfer(args.text, profile, passphrase=args.passphrase)
+    desc = f"{len(args.text.encode('utf-8'))} bytes"
+    return chunks, desc
+
+
 def _cmd_send(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
-    text = _load_text_input(args.text, args.file)
     amplitude = _validate_amplitude(args.amplitude)
+    chunks, desc = _build_transfer_chunks(args, profile)
 
-    frame = encode_frame(text, profile, passphrase=args.passphrase)
-    waveform = modulate_frame(frame, profile, amplitude=amplitude)
+    waveform = modulate_transfer(
+        chunks, profile, amplitude=amplitude, repeat=args.repeat
+    )
     duration_s = len(waveform) / profile.sample_rate
 
     print(
-        f"Transmitting {len(text.encode('utf-8'))} bytes "
-        f"(profile={profile.name}, encrypted={'yes' if args.passphrase else 'no'}, "
-        f"duration={duration_s:.2f}s)..."
+        f"Transmitting {desc} "
+        f"(profile={profile.name}, chunks={len(chunks)}, repeat={args.repeat}x, "
+        f"encrypted={'yes' if args.passphrase else 'no'}, duration={duration_s:.2f}s)..."
     )
     play_audio(waveform, profile.sample_rate, device=_parse_device(args.device))
     print("Transmission complete.")
@@ -136,19 +164,42 @@ def _cmd_listen(args: argparse.Namespace) -> int:
             )
         elif event.kind == "header" and event.header is not None:
             h = event.header
+            chunk_str = (
+                f", chunk={h.chunk_index + 1}/{h.total_chunks}"
+                if h.total_chunks > 1
+                else ""
+            )
             print(
-                f"[HEADER] Receiving {h.body_len} bytes "
+                f"[HEADER] Receiving {h.body_len} bytes{chunk_str} "
                 f"(encrypted={'yes' if h.is_encrypted else 'no'}, "
                 f"compressed={'yes' if h.is_compressed else 'no'}, "
                 f"header_fec={h.header_errors_corrected})"
             )
+        elif event.kind == "chunk" and event.chunk is not None:
+            c = event.chunk
+            dup_str = " [duplicate]" if c.duplicate else ""
+            print(
+                f"[CHUNK {c.received_count}/{c.total_chunks}] "
+                f"transfer=0x{c.transfer_id:04X} (idx={c.chunk_index}, "
+                f"fec={c.body_errors_corrected} B){dup_str}"
+            )
         elif event.kind == "message" and event.message is not None and event.sync is not None:
             m = event.message
             fec_total = m.header_errors_corrected + m.body_errors_corrected
-            print(f"[MESSAGE] (FEC corrected {fec_total} B):\n{m.text}")
+            if m.payload_type == "file":
+                print(
+                    f"[FILE] {m.filename} ({len(m.data)} bytes, "
+                    f"chunks={m.total_chunks}, FEC={fec_total} B, "
+                    f"sha256={m.sha256[:12]}...)"
+                )
+            else:
+                print(f"[MESSAGE] (chunks={m.total_chunks}, FEC corrected {fec_total} B):\n{m.text}")
             if store is not None:
-                store.save(m, event.sync, profile.name)
-                print(f"[SAVED] -> {store.jsonl_path}")
+                saved = store.save(m, event.sync, profile.name)
+                if saved.saved_file:
+                    print(f"[SAVED FILE] -> {store.save_dir / saved.saved_file}")
+                else:
+                    print(f"[SAVED] -> {store.jsonl_path}")
             print("-" * 60)
         elif event.kind == "error":
             print(f"[ERROR] {event.error}")
@@ -172,18 +223,20 @@ def _cmd_listen(args: argparse.Namespace) -> int:
 
 def _cmd_encode_wav(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
-    text = _load_text_input(args.text, args.file)
     amplitude = _validate_amplitude(args.amplitude)
+    chunks, desc = _build_transfer_chunks(args, profile)
 
-    frame = encode_frame(text, profile, passphrase=args.passphrase)
-    waveform = modulate_frame(frame, profile, amplitude=amplitude)
+    waveform = modulate_transfer(
+        chunks, profile, amplitude=amplitude, repeat=args.repeat
+    )
     out_path = write_wav(args.output, waveform, profile.sample_rate)
     duration_s = len(waveform) / profile.sample_rate
 
     print(f"WAV written: {out_path}")
     print(
-        f"Profile: {profile.name} | Payload: {len(text.encode('utf-8'))} bytes | "
-        f"Encrypted: {'yes' if args.passphrase else 'no'} | Duration: {duration_s:.2f}s"
+        f"Profile: {profile.name} | Payload: {desc} | Chunks: {len(chunks)} | "
+        f"Repeat: {args.repeat}x | Encrypted: {'yes' if args.passphrase else 'no'} | "
+        f"Duration: {duration_s:.2f}s"
     )
     return 0
 
@@ -200,7 +253,8 @@ def _cmd_decode_wav(args: argparse.Namespace) -> int:
 
     fec_total = msg.header_errors_corrected + msg.body_errors_corrected
     print(
-        f"[DECODED] profile={profile.name} | SNR={sync.snr_db:.1f} dB | "
+        f"[DECODED] profile={profile.name} | type={msg.payload_type} | "
+        f"chunks={msg.total_chunks} | SNR={sync.snr_db:.1f} dB | "
         f"encrypted={'yes' if msg.encrypted else 'no'} | "
         f"compressed={'yes' if msg.compressed else 'no'} | FEC={fec_total} B"
     )
@@ -209,12 +263,18 @@ def _cmd_decode_wav(args: argparse.Namespace) -> int:
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(msg.text, encoding="utf-8")
-        print(f"Saved text to: {out_path}")
+        if msg.payload_type == "file":
+            out_path.write_bytes(msg.data)
+            print(f"Saved binary file to: {out_path}")
+        else:
+            out_path.write_text(msg.text, encoding="utf-8")
+            print(f"Saved text to: {out_path}")
 
     if args.save_dir:
         store = MessageStore(args.save_dir)
-        store.save(msg, sync, profile.name)
+        saved = store.save(msg, sync, profile.name)
+        if saved.saved_file:
+            print(f"Saved file to inbox: {store.save_dir / saved.saved_file}")
         print(f"Saved to inbox: {store.jsonl_path}")
 
     return 0
@@ -267,9 +327,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("devices", help="List available system audio input/output devices")
 
     # send
-    p_send = sub.add_parser("send", help="Encode and transmit text over speaker")
+    p_send = sub.add_parser("send", help="Encode and transmit text or a file over speaker")
     p_send.add_argument("text", nargs="?", default=None, help="UTF-8 text to transmit")
-    p_send.add_argument("-f", "--file", default=None, help="Read UTF-8 text from file")
+    p_send.add_argument("-f", "--file", default=None, help="Read text or binary file (<= 64 KB)")
+    p_send.add_argument(
+        "--binary",
+        action="store_true",
+        help="Send --file as a binary file transfer (preserves filename)",
+    )
+    p_send.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Repeat all chunks N times for noisy rooms (default: 1)",
+    )
     p_send.add_argument(
         "--profile",
         choices=profile_choices,
@@ -313,9 +384,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # encode-wav
-    p_ewav = sub.add_parser("encode-wav", help="Encode text into a 16-bit PCM WAV file")
+    p_ewav = sub.add_parser("encode-wav", help="Encode text or a file into a 16-bit PCM WAV file")
     p_ewav.add_argument("text", nargs="?", default=None, help="UTF-8 text to encode")
-    p_ewav.add_argument("-f", "--file", default=None, help="Read UTF-8 text from file")
+    p_ewav.add_argument("-f", "--file", default=None, help="Read text or binary file (<= 64 KB)")
+    p_ewav.add_argument(
+        "--binary",
+        action="store_true",
+        help="Encode --file as a binary file transfer (preserves filename)",
+    )
+    p_ewav.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Repeat all chunks N times for noisy rooms (default: 1)",
+    )
     p_ewav.add_argument(
         "--profile",
         choices=profile_choices,

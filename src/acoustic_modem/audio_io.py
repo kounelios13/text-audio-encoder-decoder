@@ -21,15 +21,17 @@ from .dsp import (
 )
 from .framing import (
     HEADER_ENCODED_LEN,
+    ChunkProgress,
     DecodedMessage,
     FrameHeader,
     FramingError,
-    decode_body,
+    TransferAssembler,
+    decode_chunk_body,
     decode_header,
 )
 from .profiles import AudioProfile
 
-EventKind = Literal["sync", "header", "message", "error"]
+EventKind = Literal["sync", "header", "chunk", "message", "error"]
 
 
 class AudioIOError(Exception):
@@ -56,6 +58,7 @@ class ReceiverEvent:
     kind: EventKind
     sync: SyncResult | None = None
     header: FrameHeader | None = None
+    chunk: ChunkProgress | None = None
     message: DecodedMessage | None = None
     error: str | None = None
 
@@ -211,6 +214,7 @@ class StreamingReceiver:
         self._current_sync: SyncResult | None = None
         self._current_header: FrameHeader | None = None
         self._body_start: int = 0
+        self._assembler = TransferAssembler(profile, passphrase=passphrase)
         self.last_rms_dbfs: float = -120.0
 
     @property
@@ -342,11 +346,13 @@ class StreamingReceiver:
                         self.profile,
                     )
                     body_end = tracked_end
-                    msg = decode_body(
-                        body_bytes,
+                    chunk_plain, body_errors = decode_chunk_body(
+                        body_bytes, self._current_header, self.profile
+                    )
+                    progress, msg = self._assembler.add_chunk(
                         self._current_header,
-                        self.profile,
-                        passphrase=self.passphrase,
+                        chunk_plain,
+                        body_errors_corrected=body_errors,
                     )
                 except (DSPError, FramingError, DecryptionError) as exc:
                     events.append(
@@ -360,14 +366,26 @@ class StreamingReceiver:
                     self._reset_to_listening(min(len(self._buf), body_end))
                     continue
 
-                events.append(
-                    ReceiverEvent(
-                        kind="message",
-                        sync=self._current_sync,
-                        header=self._current_header,
-                        message=msg,
+                if self._current_header.total_chunks > 1:
+                    events.append(
+                        ReceiverEvent(
+                            kind="chunk",
+                            sync=self._current_sync,
+                            header=self._current_header,
+                            chunk=progress,
+                        )
                     )
-                )
+
+                if msg is not None:
+                    events.append(
+                        ReceiverEvent(
+                            kind="message",
+                            sync=self._current_sync,
+                            header=self._current_header,
+                            chunk=progress,
+                            message=msg,
+                        )
+                    )
                 self._reset_to_listening(min(len(self._buf), body_end))
 
         return events

@@ -82,28 +82,28 @@ def test_encrypted_frame_roundtrip_and_errors():
         decode_frame(frame, profile, passphrase="wrong-secret")
 
 
-def test_header_fec_recovers_up_to_3_corrupted_bytes():
+def test_header_fec_recovers_up_to_4_corrupted_bytes():
     profile = get_profile(DEFAULT_PROFILE)
     frame = bytearray(encode_frame("Header resilience test", profile))
 
-    # Corrupt 3 bytes in the 10-byte RS-protected header (rs_nsym=6 -> t=3)
-    for idx in (0, 3, 8):
+    # Corrupt 4 bytes in the 18-byte RS-protected v3 header (rs_nsym=8 -> t=4)
+    for idx in (0, 4, 10, 15):
         frame[idx] ^= 0xFF
 
     header = decode_header(bytes(frame[:HEADER_ENCODED_LEN]))
-    assert header.header_errors_corrected == 3
+    assert header.header_errors_corrected == 4
 
     decoded = decode_body(bytes(frame[HEADER_ENCODED_LEN:]), header, profile)
     assert decoded.text == "Header resilience test"
-    assert decoded.header_errors_corrected == 3
+    assert decoded.header_errors_corrected == 4
 
 
 def test_header_fec_fails_when_overwhelmed():
     profile = get_profile(DEFAULT_PROFILE)
     frame = bytearray(encode_frame("Too many header errors", profile))
 
-    # Corrupt 4 bytes (> t=3)
-    for idx in (0, 1, 2, 3):
+    # Corrupt 5 bytes (> t=4)
+    for idx in (0, 1, 2, 3, 4):
         frame[idx] ^= 0xFF
 
     with pytest.raises(FramingError, match="Header FEC failed"):

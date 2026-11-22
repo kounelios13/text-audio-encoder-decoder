@@ -27,8 +27,15 @@ from scipy.signal import resample_poly
 
 from ..audio_io import AudioIOError, StreamingReceiver, read_wav
 from ..crypto import DecryptionError
-from ..dsp import DSPError, decode_audio_buffer, modulate_frame
-from ..framing import MAX_PAYLOAD_BYTES, FramingError, encode_frame
+from ..dsp import DSPError, decode_audio_buffer, modulate_transfer
+from ..framing import (
+    MAX_PAYLOAD_BYTES,
+    MAX_TRANSFER_BYTES,
+    PAYLOAD_FILE,
+    FramingError,
+    encode_text_transfer,
+    encode_transfer,
+)
 from ..profiles import DEFAULT_PROFILE, PROFILES, get_profile
 from ..storage import MessageStore
 
@@ -40,6 +47,7 @@ class EncodeRequest(BaseModel):
     profile: str = DEFAULT_PROFILE
     passphrase: str | None = None
     amplitude: float = Field(default=0.8, gt=0.0, le=1.0)
+    repeat: int = Field(default=1, ge=1, le=5)
 
 
 def _samples_to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
@@ -70,6 +78,7 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
         return {
             "default": DEFAULT_PROFILE,
             "max_payload_bytes": MAX_PAYLOAD_BYTES,
+            "max_transfer_bytes": MAX_TRANSFER_BYTES,
             "profiles": [
                 {
                     "name": p.name,
@@ -87,8 +96,10 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
         try:
             profile = get_profile(req.profile)
             passphrase = req.passphrase if req.passphrase else None
-            frame = encode_frame(req.text, profile, passphrase=passphrase)
-            waveform = modulate_frame(frame, profile, amplitude=req.amplitude)
+            chunks = encode_text_transfer(req.text, profile, passphrase=passphrase)
+            waveform = modulate_transfer(
+                chunks, profile, amplitude=req.amplitude, repeat=req.repeat
+            )
         except (ValueError, FramingError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -100,7 +111,53 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
             headers={
                 "Content-Disposition": 'attachment; filename="acoustic_message.wav"',
                 "X-Duration-Seconds": f"{duration_s:.2f}",
+                "X-Total-Chunks": str(len(chunks)),
                 "X-Profile": profile.name,
+            },
+        )
+
+    @app.post("/api/encode-file")
+    async def api_encode_file(
+        file: UploadFile = File(...),
+        profile: str = Form(DEFAULT_PROFILE),
+        passphrase: str | None = Form(None),
+        repeat: int = Form(1),
+        amplitude: float = Form(0.8),
+    ) -> Response:
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        if repeat < 1 or repeat > 5:
+            raise HTTPException(status_code=400, detail="repeat must be between 1 and 5")
+        if not (0.0 < amplitude <= 1.0):
+            raise HTTPException(status_code=400, detail="amplitude must be in (0.0, 1.0]")
+
+        try:
+            prof = get_profile(profile)
+            pw = passphrase if passphrase else None
+            chunks = encode_transfer(
+                raw_bytes,
+                prof,
+                payload_type=PAYLOAD_FILE,
+                filename=file.filename or "upload.bin",
+                passphrase=pw,
+            )
+            waveform = modulate_transfer(
+                chunks, prof, amplitude=amplitude, repeat=repeat
+            )
+        except (ValueError, FramingError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        wav_bytes = _samples_to_wav_bytes(waveform, prof.sample_rate)
+        duration_s = len(waveform) / prof.sample_rate
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Content-Disposition": 'attachment; filename="acoustic_file.wav"',
+                "X-Duration-Seconds": f"{duration_s:.2f}",
+                "X-Total-Chunks": str(len(chunks)),
+                "X-Profile": prof.name,
             },
         )
 
@@ -137,6 +194,11 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
         stored = store.save(msg, sync, prof.name) if save else None
         return {
             "text": msg.text,
+            "payload_type": msg.payload_type,
+            "filename": msg.filename,
+            "size_bytes": len(msg.data) if msg.data else len(msg.text.encode("utf-8")),
+            "sha256": msg.sha256,
+            "total_chunks": msg.total_chunks,
             "profile": prof.name,
             "encrypted": msg.encrypted,
             "compressed": msg.compressed,
@@ -145,6 +207,16 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
             "body_errors_corrected": msg.body_errors_corrected,
             "stored": asdict(stored) if stored else None,
         }
+
+    @app.get("/api/files/{filename}")
+    async def api_download_file(filename: str) -> FileResponse:
+        safe_name = Path(filename).name
+        if safe_name != filename or not safe_name:
+            raise HTTPException(status_code=400, detail="Invalid filename")
+        target = (store.files_dir / safe_name).resolve()
+        if not target.exists() or target.parent != store.files_dir.resolve():
+            raise HTTPException(status_code=404, detail="File not found")
+        return FileResponse(target, filename=safe_name)
 
     @app.get("/api/messages")
     async def api_messages() -> dict:
@@ -220,9 +292,23 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
                         {
                             "type": "header",
                             "body_len": ev.header.body_len,
+                            "chunk_index": ev.header.chunk_index,
+                            "total_chunks": ev.header.total_chunks,
                             "encrypted": ev.header.is_encrypted,
                             "compressed": ev.header.is_compressed,
                             "header_fec": ev.header.header_errors_corrected,
+                        }
+                    )
+                elif ev.kind == "chunk" and ev.chunk is not None:
+                    await ws.send_json(
+                        {
+                            "type": "chunk",
+                            "transfer_id": f"{ev.chunk.transfer_id:04X}",
+                            "chunk_index": ev.chunk.chunk_index,
+                            "received": ev.chunk.received_count,
+                            "total": ev.chunk.total_chunks,
+                            "duplicate": ev.chunk.duplicate,
+                            "body_fec": ev.chunk.body_errors_corrected,
                         }
                     )
                 elif ev.kind == "message" and ev.message is not None and ev.sync is not None:

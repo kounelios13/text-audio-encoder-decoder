@@ -2,7 +2,7 @@
 
 An offline laptop-to-laptop text-to-audio communication tool for **Linux** and **Windows 10/11**, engineered for noisy rooms (2–5+ m).
 
-- **v2 (`src/acoustic_modem/`)** — *Phases 1–5 complete*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, balanced multi-block Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox auto-save, full CLI, and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
+- **v2 (`src/acoustic_modem/`)** — *Phases 1–6 complete (Protocol v3)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, unified multi-packet chunking for large text & arbitrary binary files (up to 64 KB) with `--repeat N` redundancy and SHA-256 verification, balanced Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption (including encrypted filenames), real-time speaker/microphone streaming, inbox & file persistence, full CLI, and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
@@ -48,13 +48,13 @@ acoustic-modem listen --profile audible-robust --passphrase "shared-secret" --sa
 - Automatically saves every received message to `./inbox/messages.jsonl` and `./inbox/messages.txt` (pass `--no-save` to disable).
 - Press `Ctrl+C` to stop.
 
-### 3. Sender — Transmit Text Over Speaker
+### 3. Sender — Transmit Text or Any File Over Speaker
 ```bash
 # Inline text
 acoustic-modem send "Meet at 18:00" --profile audible-robust --passphrase "shared-secret"
 
-# From a UTF-8 text file (up to 1024 bytes)
-acoustic-modem send --file note.txt --profile audible-fast --device 3
+# Any text or binary file (up to 64 KB) with optional --repeat N for noisy rooms
+acoustic-modem send --file photo.png --profile audible-robust --repeat 2 --passphrase "shared-secret"
 ```
 
 ### 4. Offline WAV Mode (Testing & Phone Playback)
@@ -108,7 +108,7 @@ All profiles run at `48,000 Hz` mono float32 and use **2x dual-tone frequency di
 | `ultrasonic` | Dual-tone 2-FSK | `(17400, 18400)`, `(17900, 18900)` | `60 ms + 20 ms` | `64` (32 B/block) | `8` | Near-inaudible, short range |
 
 ### Protocol & DSP Stack
-- **Framing & FEC (`framing.py`):** Up to 1024 UTF-8 bytes, smart `zlib` compression, 10-byte RS-protected header (recovers up to 3 corrupted bytes), balanced multi-block Reed-Solomon FEC, and zero-padding matrix byte interleaving.
+- **Framing & FEC (`framing.py`):** Protocol v3 unified chunked transfers up to **64 KB** (text or arbitrary binary files), privacy-preserving inner envelope (payload type + sanitized filename + SHA-256 compressed & encrypted once per transfer), `18 B` RS-protected header (recovers up to 4 corrupted bytes), balanced Reed-Solomon FEC per chunk, matrix byte interleaving, and `TransferAssembler` deduplication for `--repeat N`.
 - **Encryption (`crypto.py`):** Optional AES-256-GCM with `scrypt` key derivation (`16 B salt || 12 B nonce || ciphertext + 16 B tag`).
 - **DSP (`dsp.py`):** Causal 4th-order Butterworth bandpass filter, Linear FM sync chirp with gain/phase-invariant Hilbert matched-filter detector, dual-tone FSK demodulator with reverb-tail trimming and ±1 ms clock-drift tracking.
 - **Audio & Storage (`audio_io.py`, `storage.py`):** `sounddevice` I/O, WAV fallback, `StreamingReceiver` state machine (`LISTENING -> HEADER_WAIT -> BODY_WAIT`), and `MessageStore` (`messages.jsonl` + `messages.txt`).
@@ -140,6 +140,7 @@ Includes unit tests for crypto, framing/FEC, CLI, streaming receiver, WAV resamp
 - [phase3.md](phase3.md) — Phase 3 audio I/O, streaming receiver & storage.
 - [phase4.md](phase4.md) — Phase 4 CLI application & verification.
 - [phase5.md](phase5.md) — Phase 5 local-network web app blueprint.
+- [phase6.md](phase6.md) — Phase 6 Protocol v3 multi-packet chunking & file transfer blueprint.
 - [testing.md](testing.md) — Single-device, virtual loopback, WAV, and web testing commands.
 
 ---

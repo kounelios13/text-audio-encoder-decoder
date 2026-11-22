@@ -12,6 +12,9 @@
   const listenState = document.getElementById("listen-state");
   const micDbfs = document.getElementById("mic-dbfs");
   const micMeterFill = document.getElementById("mic-meter-fill");
+  const chunkProgressWrap = document.getElementById("chunk-progress-wrap");
+  const chunkProgressLabel = document.getElementById("chunk-progress-label");
+  const chunkProgressFill = document.getElementById("chunk-progress-fill");
   const listenLog = document.getElementById("listen-log");
   const inboxList = document.getElementById("inbox-list");
   const btnRefreshInbox = document.getElementById("btn-refresh-inbox");
@@ -19,13 +22,18 @@
   const wavUploadStatus = document.getElementById("wav-upload-status");
 
   const sendText = document.getElementById("send-text");
+  const sendRepeat = document.getElementById("send-repeat");
+  const selectedFileBanner = document.getElementById("selected-file-banner");
+  const selectedFileLabel = document.getElementById("selected-file-label");
+  const btnClearFile = document.getElementById("btn-clear-file");
   const byteCounter = document.getElementById("byte-counter");
   const sendFileInput = document.getElementById("send-file-input");
   const btnPlayAudio = document.getElementById("btn-play-audio");
   const btnDownloadWav = document.getElementById("btn-download-wav");
   const sendStatus = document.getElementById("send-status");
 
-  let maxPayloadBytes = 1024;
+  let maxTransferBytes = 65536;
+  let selectedFile = null;
   let isListening = false;
   let ws = null;
   let audioCtx = null;
@@ -120,7 +128,7 @@
   async function loadProfiles() {
     const res = await fetch("/api/profiles");
     const data = await res.json();
-    maxPayloadBytes = data.max_payload_bytes || 1024;
+    maxTransferBytes = data.max_transfer_bytes || 65536;
     for (const sel of [listenProfile, sendProfile]) {
       sel.innerHTML = "";
       for (const p of data.profiles) {
@@ -150,15 +158,33 @@
       const flags = [];
       if (m.encrypted) flags.push("encrypted");
       if (m.compressed) flags.push("compressed");
+      if (m.total_chunks && m.total_chunks > 1) flags.push(`${m.total_chunks} chunks`);
       const ts = m.timestamp_utc ? new Date(m.timestamp_utc).toLocaleString() : "just now";
       meta.textContent = `${ts} · ${m.profile} · SNR ${m.snr_db} dB · FEC ${fec} B${flags.length ? " · " + flags.join(", ") : ""}`;
-
-      const body = document.createElement("p");
-      body.className = "msg-body";
-      body.textContent = m.text;
-
       item.appendChild(meta);
-      item.appendChild(body);
+
+      if (m.payload_type === "file") {
+        const row = document.createElement("div");
+        row.className = "msg-file-row";
+        const info = document.createElement("span");
+        info.textContent = `File: ${m.filename || "received.bin"} (${m.size_bytes || 0} B)`;
+        row.appendChild(info);
+        if (m.saved_file) {
+          const baseName = m.saved_file.split("/").pop();
+          const dl = document.createElement("a");
+          dl.href = `/api/files/${encodeURIComponent(baseName)}`;
+          dl.className = "btn btn-primary btn-sm";
+          dl.textContent = "Download File";
+          row.appendChild(dl);
+        }
+        item.appendChild(row);
+      } else {
+        const body = document.createElement("p");
+        body.className = "msg-body";
+        body.textContent = m.text;
+        item.appendChild(body);
+      }
+
       inboxList.appendChild(item);
     }
   }
@@ -268,13 +294,25 @@
         appendLog(`Chirp sync detected (SNR ${msg.snr_db} dB, score ${msg.score})`, "warn");
       } else if (msg.type === "header") {
         setPill(listenState, "RECEIVING", "pill-sync");
+        const cinfo = msg.total_chunks > 1 ? ` chunk ${msg.chunk_index + 1}/${msg.total_chunks}` : "";
         appendLog(
-          `Header OK: ${msg.body_len} B (enc=${msg.encrypted ? "yes" : "no"}, fec=${msg.header_fec})`,
+          `Header OK:${cinfo} ${msg.body_len} B (enc=${msg.encrypted ? "yes" : "no"}, fec=${msg.header_fec})`,
+          "warn"
+        );
+      } else if (msg.type === "chunk") {
+        chunkProgressWrap.classList.remove("hidden");
+        const pct = Math.round((msg.received / msg.total) * 100);
+        chunkProgressLabel.textContent = `${msg.received} / ${msg.total} chunks (0x${msg.transfer_id})`;
+        chunkProgressFill.style.width = `${pct}%`;
+        appendLog(
+          `Chunk ${msg.received}/${msg.total} (idx=${msg.chunk_index}, fec=${msg.body_fec} B${msg.duplicate ? ", dup" : ""})`,
           "warn"
         );
       } else if (msg.type === "message") {
         setPill(listenState, "LISTENING", "pill-live");
-        appendLog(`Decoded message (${msg.record.text.length} chars)`, "ok");
+        chunkProgressWrap.classList.add("hidden");
+        chunkProgressFill.style.width = "0%";
+        appendLog(`Decoded ${msg.record.payload_type || "message"}: ${msg.record.text.slice(0, 60)}`, "ok");
         refreshInbox();
       } else if (msg.type === "error") {
         setPill(listenState, "LISTENING", "pill-live");
@@ -364,46 +402,71 @@
 
   // --- Send tab ---
   function updateByteCounter() {
-    const bytes = new TextEncoder().encode(sendText.value).length;
-    byteCounter.textContent = `${bytes} / ${maxPayloadBytes} B`;
-    byteCounter.className = bytes > maxPayloadBytes ? "pill pill-err" : "pill pill-idle";
+    const bytes = selectedFile
+      ? selectedFile.size
+      : new TextEncoder().encode(sendText.value).length;
+    byteCounter.textContent = `${bytes} / ${maxTransferBytes} B`;
+    byteCounter.className = bytes > maxTransferBytes ? "pill pill-err" : "pill pill-idle";
   }
 
   sendText.addEventListener("input", updateByteCounter);
 
+  btnClearFile.addEventListener("click", () => {
+    selectedFile = null;
+    selectedFileBanner.classList.add("hidden");
+    sendText.disabled = false;
+    updateByteCounter();
+    sendStatus.textContent = "";
+  });
+
   sendFileInput.addEventListener("change", async () => {
     const file = sendFileInput.files[0];
     if (!file) return;
-    const text = await file.text();
-    sendText.value = text;
+    selectedFile = file;
+    selectedFileLabel.textContent = `Attached file: ${file.name} (${file.size} bytes)`;
+    selectedFileBanner.classList.remove("hidden");
+    sendText.disabled = true;
     updateByteCounter();
-    sendStatus.textContent = `Loaded ${file.name}.`;
+    sendStatus.textContent = `Ready to transmit ${file.name}.`;
     sendFileInput.value = "";
   });
 
   async function requestEncodedWav() {
-    const text = sendText.value;
-    if (!text) {
-      sendStatus.textContent = "Enter a message or load a .txt file first.";
-      return null;
+    const repeat = parseInt(sendRepeat.value, 10) || 1;
+    let res;
+    if (selectedFile) {
+      const form = new FormData();
+      form.append("file", selectedFile);
+      form.append("profile", sendProfile.value);
+      if (sendPassphrase.value) form.append("passphrase", sendPassphrase.value);
+      form.append("repeat", String(repeat));
+      res = await fetch("/api/encode-file", { method: "POST", body: form });
+    } else {
+      const text = sendText.value;
+      if (!text) {
+        sendStatus.textContent = "Enter a message or attach a file first.";
+        return null;
+      }
+      res = await fetch("/api/encode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text,
+          profile: sendProfile.value,
+          passphrase: sendPassphrase.value || null,
+          repeat,
+        }),
+      });
     }
-    const res = await fetch("/api/encode", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text,
-        profile: sendProfile.value,
-        passphrase: sendPassphrase.value || null,
-      }),
-    });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
       sendStatus.textContent = `Encode error: ${err.detail || res.statusText}`;
       return null;
     }
     const duration = res.headers.get("X-Duration-Seconds") || "?";
+    const chunks = res.headers.get("X-Total-Chunks") || "1";
     const buf = await res.arrayBuffer();
-    return { buf, duration };
+    return { buf, duration, chunks };
   }
 
   btnPlayAudio.addEventListener("click", async () => {

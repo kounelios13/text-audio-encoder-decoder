@@ -9,13 +9,16 @@ from scipy.signal import butter, chirp, fftconvolve, hilbert, sosfilt
 from .framing import (
     HEADER_ENCODED_LEN,
     DecodedMessage,
-    decode_body,
+    FramingError,
+    TransferAssembler,
+    decode_chunk_body,
     decode_header,
 )
 from .profiles import AudioProfile
 
 LEAD_SILENCE_S = 0.10
 TRAIL_SILENCE_S = 0.10
+INTER_CHUNK_SILENCE_S = 0.30
 
 
 class DSPError(Exception):
@@ -86,12 +89,14 @@ def detect_chirp(
     profile: AudioProfile,
     threshold: float = 0.16,
     min_snr_db: float = 11.0,
+    find_first: bool = False,
 ) -> SyncResult | None:
     """Locate the synchronization chirp using normalized FFT matched filtering.
 
     Uses the analytic envelope (Hilbert transform) of the cross-correlation so
     detection is invariant to carrier phase shifts, polarity inversion, and
-    fractional-sample delays.
+    fractional-sample delays. When `find_first=True`, locks onto the earliest
+    chirp in the buffer (needed for multi-chunk offline buffers).
     """
     x = np.asarray(filtered_samples, dtype=np.float64)
     template = generate_chirp(profile).astype(np.float64)
@@ -125,7 +130,16 @@ def detect_chirp(
     norm_env = np.zeros_like(env)
     norm_env[valid_mask] = env[valid_mask] / local_norm[valid_mask]
 
-    peak_idx = int(np.argmax(norm_env))
+    if find_first:
+        above = np.flatnonzero(norm_env >= threshold)
+        if above.size == 0:
+            return None
+        first_idx = int(above[0])
+        win_end = min(len(norm_env), first_idx + chirp_len)
+        peak_idx = first_idx + int(np.argmax(norm_env[first_idx:win_end]))
+    else:
+        peak_idx = int(np.argmax(norm_env))
+
     peak_val = float(norm_env[peak_idx])
     if peak_val < threshold:
         return None
@@ -217,6 +231,30 @@ def modulate_frame(
         parts.append(sym_waves)
     parts.append(np.zeros(trail_samples, dtype=np.float32))
 
+    return np.concatenate(parts)
+
+
+def modulate_transfer(
+    chunks: list[bytes],
+    profile: AudioProfile,
+    amplitude: float = 0.8,
+    repeat: int = 1,
+) -> np.ndarray:
+    """Modulate one or more v3 chunks into a waveform with inter-chunk gaps."""
+    if not chunks:
+        raise ValueError("chunks must not be empty")
+    if repeat < 1:
+        raise ValueError("repeat must be >= 1")
+
+    gap = np.zeros(int(round(INTER_CHUNK_SILENCE_S * profile.sample_rate)), dtype=np.float32)
+    chunk_waves = [modulate_frame(c, profile, amplitude=amplitude) for c in chunks]
+
+    parts: list[np.ndarray] = []
+    for rep in range(repeat):
+        for idx, wave in enumerate(chunk_waves):
+            if parts:
+                parts.append(gap)
+            parts.append(wave)
     return np.concatenate(parts)
 
 
@@ -335,19 +373,66 @@ def decode_audio_buffer(
     passphrase: str | None = None,
     sync_threshold: float = 0.16,
 ) -> tuple[DecodedMessage, SyncResult]:
-    """End-to-end offline decode of an audio buffer into a verified message."""
+    """End-to-end offline decode of a 1-chunk or multi-chunk audio buffer."""
     filtered = apply_bandpass(samples, profile)
-    sync = detect_chirp(filtered, profile, threshold=sync_threshold)
-    if sync is None:
+    assembler = TransferAssembler(profile, passphrase=passphrase)
+
+    fs = profile.sample_rate
+    chirp_samples = int(round(profile.chirp_duration_s * fs))
+    slot_samples = int(round(profile.total_symbol_duration_s * fs))
+    syms_per_byte = 8 // profile.bits_per_symbol
+
+    offset = 0
+    first_sync: SyncResult | None = None
+    last_error: Exception | None = None
+
+    while offset + chirp_samples <= len(filtered):
+        sub = filtered[offset:]
+        sync = detect_chirp(sub, profile, threshold=sync_threshold, find_first=True)
+        if sync is None:
+            break
+
+        abs_sync = SyncResult(
+            chirp_start_sample=offset + sync.chirp_start_sample,
+            data_start_sample=offset + sync.data_start_sample,
+            correlation_score=sync.correlation_score,
+            snr_db=sync.snr_db,
+        )
+        if first_sync is None:
+            first_sync = abs_sync
+
+        try:
+            header_bytes, body_start = _demodulate_bytes_with_pos(
+                filtered, abs_sync.data_start_sample, HEADER_ENCODED_LEN, profile
+            )
+            header = decode_header(header_bytes)
+        except (DSPError, FramingError) as exc:
+            last_error = exc
+            offset = abs_sync.chirp_start_sample + chirp_samples
+            continue
+
+        body_end = body_start + header.body_len * syms_per_byte * slot_samples
+        try:
+            body_bytes, tracked_end = _demodulate_bytes_with_pos(
+                filtered, body_start, header.body_len, profile
+            )
+            body_end = tracked_end
+            chunk_plain, body_errors = decode_chunk_body(body_bytes, header, profile)
+            _, message = assembler.add_chunk(
+                header, chunk_plain, body_errors_corrected=body_errors
+            )
+        except (DSPError, FramingError) as exc:
+            last_error = exc
+            offset = max(abs_sync.chirp_start_sample + chirp_samples, body_end)
+            continue
+
+        if message is not None:
+            return message, first_sync
+
+        offset = max(abs_sync.chirp_start_sample + chirp_samples, body_end)
+
+    if first_sync is None:
         raise DSPError("Synchronization chirp not detected")
-
-    header_bytes, body_start = _demodulate_bytes_with_pos(
-        filtered, sync.data_start_sample, HEADER_ENCODED_LEN, profile
-    )
-    header = decode_header(header_bytes)
-
-    body_bytes, _ = _demodulate_bytes_with_pos(
-        filtered, body_start, header.body_len, profile
-    )
-    message = decode_body(body_bytes, header, profile, passphrase=passphrase)
-    return message, sync
+    if last_error is not None:
+        raise last_error
+    raise DSPError("Incomplete multi-chunk transfer in audio buffer")

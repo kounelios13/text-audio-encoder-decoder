@@ -68,6 +68,16 @@
           </div>
         </div>
 
+        <div id="chunk-progress-wrap" class="meter-wrap hidden">
+          <div class="meter-label">
+            <span>Multi-Chunk Transfer</span>
+            <span id="chunk-progress-label">0 / 0 chunks</span>
+          </div>
+          <div class="meter-track">
+            <div id="chunk-progress-fill" class="meter-fill progress-fill"></div>
+          </div>
+        </div>
+
         <div id="listen-log" class="status-log" aria-live="polite"></div>
 
         <div class="divider"></div>
@@ -100,8 +110,8 @@
     <section id="tab-send" class="panel">
       <div class="card">
         <div class="card-header">
-          <h2>Transmit Message</h2>
-          <span id="byte-counter" class="pill pill-idle">0 / 1024 B</span>
+          <h2>Transmit Message or File</h2>
+          <span id="byte-counter" class="pill pill-idle">0 / 65536 B</span>
         </div>
 
         <div class="form-row">
@@ -122,20 +132,33 @@
               <option value="">System Default Speaker</option>
             </select>
           </label>
+          <label>
+            Chunk Repeat (Noisy Rooms)
+            <select id="send-repeat">
+              <option value="1" selected>1x (Normal)</option>
+              <option value="2">2x (Noisy Room)</option>
+              <option value="3">3x (Extreme)</option>
+            </select>
+          </label>
           <div class="device-refresh-wrap">
             <button id="btn-refresh-devices-send" type="button" class="btn btn-secondary btn-sm">Refresh Devices</button>
           </div>
         </div>
 
+        <div id="selected-file-banner" class="file-banner hidden">
+          <span id="selected-file-label"></span>
+          <button id="btn-clear-file" type="button" class="btn btn-secondary btn-sm">Clear File</button>
+        </div>
+
         <label class="full-width">
           Message Text
-          <textarea id="send-text" rows="5" placeholder="Type your message here or load a .txt file below..."></textarea>
+          <textarea id="send-text" rows="5" placeholder="Type your message here or attach any file (up to 64 KB) below..."></textarea>
         </label>
 
         <div class="send-toolbar">
           <label class="btn btn-secondary file-btn">
-            Load .txt File
-            <input id="send-file-input" type="file" accept=".txt,text/plain" hidden />
+            Attach File (Any, &le; 64 KB)
+            <input id="send-file-input" type="file" hidden />
           </label>
           <div class="actions">
             <button id="btn-download-wav" class="btn btn-secondary">Download WAV</button>
