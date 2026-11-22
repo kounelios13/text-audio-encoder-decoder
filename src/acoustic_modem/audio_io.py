@@ -28,10 +28,11 @@ from .framing import (
     TransferAssembler,
     decode_chunk_body,
     decode_header,
+    decode_nack_body,
 )
 from .profiles import AudioProfile
 
-EventKind = Literal["sync", "header", "chunk", "message", "error"]
+EventKind = Literal["sync", "header", "chunk", "message", "ack", "nack", "error"]
 
 
 class AudioIOError(Exception):
@@ -60,6 +61,7 @@ class ReceiverEvent:
     header: FrameHeader | None = None
     chunk: ChunkProgress | None = None
     message: DecodedMessage | None = None
+    missing_chunks: tuple[int, ...] = ()
     error: str | None = None
 
 
@@ -314,6 +316,17 @@ class StreamingReceiver:
                     self._reset_to_listening(self._chirp_samples)
                     continue
 
+                if header.is_ack and header.body_len == 0:
+                    events.append(
+                        ReceiverEvent(
+                            kind="ack",
+                            sync=self._current_sync,
+                            header=header,
+                        )
+                    )
+                    self._reset_to_listening(min(len(self._buf), body_start))
+                    continue
+
                 self._current_header = header
                 self._body_start = body_start
                 self._state = "BODY_WAIT"
@@ -346,6 +359,21 @@ class StreamingReceiver:
                         self.profile,
                     )
                     body_end = tracked_end
+                    if self._current_header.is_nack:
+                        missing = decode_nack_body(
+                            body_bytes, self._current_header, self.profile
+                        )
+                        events.append(
+                            ReceiverEvent(
+                                kind="nack",
+                                sync=self._current_sync,
+                                header=self._current_header,
+                                missing_chunks=tuple(missing),
+                            )
+                        )
+                        self._reset_to_listening(min(len(self._buf), body_end))
+                        continue
+
                     chunk_plain, body_errors = decode_chunk_body(
                         body_bytes, self._current_header, self.profile
                     )
@@ -406,6 +434,7 @@ def listen_microphone(
     blocksize: int = 0,
     sync_threshold: float = 0.16,
     warmup_s: float = 0.25,
+    tx_mute_event: threading.Event | None = None,
 ) -> None:
     """Continuously capture microphone audio and dispatch ReceiverEvents."""
     sd = _import_sounddevice()
@@ -418,6 +447,8 @@ def listen_microphone(
     warmup_remaining = int(round(warmup_s * profile.sample_rate))
 
     def _callback(indata, frames, time_info, status):  # noqa: ARG001
+        if tx_mute_event is not None and tx_mute_event.is_set():
+            return
         audio_queue.put(indata[:, 0].copy())
 
     try:

@@ -1,6 +1,14 @@
 (() => {
   const listenProfile = document.getElementById("listen-profile");
   const sendProfile = document.getElementById("send-profile");
+  const chatProfile = document.getElementById("chat-profile");
+  const chatName = document.getElementById("chat-name");
+  const chatPassphrase = document.getElementById("chat-passphrase");
+  const btnChatToggle = document.getElementById("btn-chat-toggle");
+  const chatState = document.getElementById("chat-state");
+  const chatFeed = document.getElementById("chat-feed");
+  const chatInput = document.getElementById("chat-input");
+  const btnChatSend = document.getElementById("btn-chat-send");
   const listenDevice = document.getElementById("listen-device");
   const sendDevice = document.getElementById("send-device");
   const btnRefreshDevicesListen = document.getElementById("btn-refresh-devices-listen");
@@ -129,7 +137,7 @@
     const res = await fetch("/api/profiles");
     const data = await res.json();
     maxTransferBytes = data.max_transfer_bytes || 65536;
-    for (const sel of [listenProfile, sendProfile]) {
+    for (const sel of [listenProfile, sendProfile, chatProfile]) {
       sel.innerHTML = "";
       for (const p of data.profiles) {
         const opt = document.createElement("option");
@@ -525,6 +533,195 @@
     a.click();
     URL.revokeObjectURL(url);
     sendStatus.textContent = `Downloaded acoustic_message.wav (${encoded.duration}s).`;
+  });
+
+  // --- Two-Way Chat tab ---
+  let chatActive = false;
+  let chatWs = null;
+  let chatAudioCtx = null;
+  let chatStream = null;
+  let chatSource = null;
+  let chatProcessor = null;
+  let chatTxMuted = false;
+  const chatBadges = new Map();
+  const chatAckTimers = new Map();
+
+  function addChatBubble(who, senderLabel, text, transferId = null, statusText = "") {
+    if (chatFeed.querySelector(".muted")) {
+      chatFeed.innerHTML = "";
+    }
+    const bubble = document.createElement("div");
+    bubble.className = `chat-bubble ${who}`;
+    const meta = document.createElement("div");
+    meta.className = "chat-bubble-meta";
+    const statusSpan = document.createElement("span");
+    statusSpan.textContent = statusText ? ` · ${statusText}` : "";
+    if (transferId) chatBadges.set(transferId, statusSpan);
+    meta.textContent = `${senderLabel} · ${new Date().toLocaleTimeString()}`;
+    meta.appendChild(statusSpan);
+
+    const body = document.createElement("div");
+    body.textContent = text;
+    bubble.appendChild(meta);
+    bubble.appendChild(body);
+    chatFeed.appendChild(bubble);
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+  }
+
+  async function playChatWavBase64(b64, delayMs = 0) {
+    if (delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+    const audio = new Audio(url);
+    if (sendDevice.value && typeof audio.setSinkId === "function") {
+      try {
+        await audio.setSinkId(sendDevice.value);
+      } catch (_) {}
+    }
+    chatTxMuted = true;
+    try {
+      await new Promise((resolve, reject) => {
+        audio.onended = resolve;
+        audio.onerror = reject;
+        audio.play().catch(reject);
+      });
+      await new Promise((r) => setTimeout(r, 400)); // reverb cooldown
+    } finally {
+      chatTxMuted = false;
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  async function startChat() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setPill(chatState, "NO MIC API", "pill-err");
+      return;
+    }
+    const audioConstraints = {
+      channelCount: 1,
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    };
+    if (listenDevice.value) {
+      audioConstraints.deviceId = { exact: listenDevice.value };
+    }
+    chatStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    chatAudioCtx = new AudioCtx({ sampleRate: 48000 });
+    await chatAudioCtx.resume();
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    chatWs = new WebSocket(`${proto}//${location.host}/ws/chat`);
+    chatWs.binaryType = "arraybuffer";
+
+    chatWs.onopen = async () => {
+      chatWs.send(
+        JSON.stringify({
+          type: "start",
+          profile: chatProfile.value,
+          sender: chatName.value.trim() || null,
+          passphrase: chatPassphrase.value || null,
+          sample_rate: chatAudioCtx.sampleRate,
+          save: true,
+          warmup_s: 0.25,
+        })
+      );
+      chatSource = chatAudioCtx.createMediaStreamSource(chatStream);
+      if (chatAudioCtx.audioWorklet) {
+        await chatAudioCtx.audioWorklet.addModule("/static/pcm-worklet.js");
+        chatProcessor = new AudioWorkletNode(chatAudioCtx, "pcm-streamer");
+        chatProcessor.port.onmessage = (ev) => {
+          if (!chatTxMuted && chatWs && chatWs.readyState === WebSocket.OPEN) {
+            chatWs.send(ev.data);
+          }
+        };
+        chatSource.connect(chatProcessor);
+      }
+      chatActive = true;
+      btnChatToggle.textContent = "Stop Chat";
+      btnChatToggle.classList.replace("btn-primary", "btn-danger");
+      setPill(chatState, "ONLINE", "pill-live");
+      chatInput.disabled = false;
+      btnChatSend.disabled = false;
+    };
+
+    chatWs.onmessage = async (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "incoming") {
+        addChatBubble("peer", `${msg.sender} (SNR ${msg.snr_db} dB)`, msg.text);
+        refreshInbox();
+      } else if (msg.type === "ack") {
+        const timer = chatAckTimers.get(msg.transfer_id);
+        if (timer) clearTimeout(timer);
+        chatAckTimers.delete(msg.transfer_id);
+        const badge = chatBadges.get(msg.transfer_id);
+        if (badge) badge.textContent = " · ✓ Delivered";
+      } else if (msg.type === "status" && msg.status === "unconfirmed") {
+        const badge = chatBadges.get(msg.transfer_id);
+        if (badge) badge.textContent = " · ✗ Unconfirmed";
+      } else if (msg.type === "tx_audio") {
+        if (msg.reason === "message") {
+          addChatBubble("me", chatName.value.trim() || "You", msg.text, msg.transfer_id, "Sending...");
+        }
+        await playChatWavBase64(msg.wav_b64, msg.delay_ms || 0);
+        if (msg.reason === "message" || msg.reason === "timeout_retry") {
+          const badge = chatBadges.get(msg.transfer_id);
+          if (badge) badge.textContent = " · Waiting ACK...";
+          const timeoutMs = chatProfile.value === "audible-fast" ? 14000 : 24000;
+          const t = setTimeout(() => {
+            if (chatWs && chatWs.readyState === WebSocket.OPEN) {
+              chatWs.send(JSON.stringify({ type: "retry", transfer_id: msg.transfer_id }));
+            }
+          }, timeoutMs);
+          chatAckTimers.set(msg.transfer_id, t);
+        }
+      }
+    };
+
+    chatWs.onclose = () => {
+      if (chatActive) stopChat();
+    };
+  }
+
+  function stopChat() {
+    chatActive = false;
+    for (const t of chatAckTimers.values()) clearTimeout(t);
+    chatAckTimers.clear();
+    if (chatWs) {
+      if (chatWs.readyState === WebSocket.OPEN) {
+        chatWs.send(JSON.stringify({ type: "stop" }));
+      }
+      chatWs.close();
+      chatWs = null;
+    }
+    if (chatProcessor) { chatProcessor.disconnect(); chatProcessor = null; }
+    if (chatSource) { chatSource.disconnect(); chatSource = null; }
+    if (chatStream) { chatStream.getTracks().forEach((t) => t.stop()); chatStream = null; }
+    if (chatAudioCtx) { chatAudioCtx.close(); chatAudioCtx = null; }
+    btnChatToggle.textContent = "Start Chat";
+    btnChatToggle.classList.replace("btn-danger", "btn-primary");
+    setPill(chatState, "OFFLINE", "pill-idle");
+    chatInput.disabled = true;
+    btnChatSend.disabled = true;
+  }
+
+  btnChatToggle.addEventListener("click", () => (chatActive ? stopChat() : startChat()));
+
+  function sendChatMessage() {
+    const text = chatInput.value.trim();
+    if (!text || !chatWs || chatWs.readyState !== WebSocket.OPEN) return;
+    chatWs.send(JSON.stringify({ type: "send", text }));
+    chatInput.value = "";
+  }
+
+  btnChatSend.addEventListener("click", sendChatMessage);
+  chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") sendChatMessage();
   });
 
   // Init

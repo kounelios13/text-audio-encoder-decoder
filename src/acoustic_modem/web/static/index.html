@@ -15,6 +15,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="listen" role="tab" aria-selected="true">Listen &amp; Inbox</button>
       <button class="tab" data-tab="send" role="tab" aria-selected="false">Send</button>
+      <button class="tab" data-tab="chat" role="tab" aria-selected="false">Chat</button>
     </nav>
   </header>
 
@@ -167,6 +168,45 @@
         </div>
 
         <p id="send-status" class="muted send-status"></p>
+      </div>
+    </section>
+
+    <!-- CHAT TAB -->
+    <section id="tab-chat" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>Two-Way Acoustic Chat</h2>
+          <span id="chat-state" class="pill pill-idle">OFFLINE</span>
+        </div>
+
+        <div class="form-row">
+          <label>
+            Your Nickname
+            <input id="chat-name" type="text" placeholder="e.g. Alice" maxlength="32" />
+          </label>
+          <label>
+            Audio Profile
+            <select id="chat-profile"></select>
+          </label>
+          <label>
+            Passphrase (optional)
+            <input id="chat-passphrase" type="password" placeholder="Shared secret" autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="listen-controls">
+          <button id="btn-chat-toggle" class="btn btn-primary">Start Chat</button>
+          <span class="muted">Half-duplex with automatic audio ACK/NACK &amp; TX self-echo muting.</span>
+        </div>
+
+        <div id="chat-feed" class="chat-feed">
+          <p class="muted">Click Start Chat to connect microphone &amp; speaker.</p>
+        </div>
+
+        <div class="chat-compose">
+          <input id="chat-input" type="text" placeholder="Type a chat message..." disabled />
+          <button id="btn-chat-send" class="btn btn-primary" disabled>Send</button>
+        </div>
       </div>
     </section>
   </main>

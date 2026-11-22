@@ -2,18 +2,23 @@
 
 import argparse
 from pathlib import Path
+import queue
+import random
 import sys
+import threading
 import time
 
 from .audio_io import (
     AudioIOError,
     ReceiverEvent,
+    _import_sounddevice,
     list_audio_devices,
     listen_microphone,
     play_audio,
     read_wav,
     write_wav,
 )
+from .chat import ChatSession
 from .crypto import DecryptionError
 from .dsp import DSPError, decode_audio_buffer, modulate_transfer
 from .framing import (
@@ -315,6 +320,157 @@ def _cmd_web(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_chat(args: argparse.Namespace) -> int:
+    profile = get_profile(args.profile)
+    amplitude = _validate_amplitude(args.amplitude)
+    store = None if args.no_save else MessageStore(args.save_dir)
+    in_dev = _parse_device(args.input_device)
+    out_dev = _parse_device(args.output_device)
+    ack_timeout = args.ack_timeout or (14.0 if profile.name == "audible-fast" else 24.0)
+
+    session = ChatSession(
+        profile=profile,
+        sender_name=args.name,
+        passphrase=args.passphrase,
+        amplitude=amplitude,
+        max_retries=args.max_retries,
+        sync_threshold=args.threshold,
+    )
+
+    sd = _import_sounddevice()
+    stop_event = threading.Event()
+    tx_mute = threading.Event()
+    tx_lock = threading.Lock()
+    ack_events: dict[int, threading.Event] = {}
+    audio_q: queue.Queue = queue.Queue()
+
+    def _transmit(waveform, label: str) -> None:
+        with tx_lock:
+            tx_mute.set()
+            try:
+                play_audio(waveform, profile.sample_rate, device=out_dev)
+                time.sleep(0.40)  # post-TX room reverb cooldown
+            finally:
+                tx_mute.clear()
+
+    def _mic_cb(indata, frames, time_info, status):  # noqa: ARG001
+        if tx_mute.is_set():
+            return
+        audio_q.put(indata[:, 0].copy())
+
+    def _rx_worker() -> None:
+        warmup = int(round(0.25 * profile.sample_rate))
+        with sd.InputStream(
+            samplerate=profile.sample_rate,
+            channels=1,
+            dtype="float32",
+            device=in_dev,
+            blocksize=0,
+            latency="high",
+            callback=_mic_cb,
+        ):
+            while not stop_event.is_set():
+                try:
+                    chunk = audio_q.get(timeout=0.1)
+                except queue.Empty:
+                    for ev in session.check_stalled_transfers():
+                        if ev.kind == "tx_audio" and ev.waveform is not None:
+                            print(f"\n[NACK ->] Requesting missing chunks {ev.missing_chunks}", flush=True)
+                            _transmit(ev.waveform, "nack")
+                    continue
+                if warmup > 0:
+                    if len(chunk) <= warmup:
+                        warmup -= len(chunk)
+                        continue
+                    chunk = chunk[warmup:]
+                    warmup = 0
+
+                for ev in session.feed_audio(chunk):
+                    if ev.kind == "incoming" and ev.message is not None and ev.sync is not None:
+                        print(
+                            f"\n[{ev.sender}] (SNR={ev.sync.snr_db:.1f} dB): {ev.text}",
+                            flush=True,
+                        )
+                        if store is not None:
+                            store.save(ev.message, ev.sync, profile.name)
+                    elif ev.kind == "chunk" and ev.chunk is not None:
+                        print(
+                            f"\n[CHUNK {ev.chunk.received_count}/{ev.chunk.total_chunks}]",
+                            flush=True,
+                        )
+                    elif ev.kind == "ack" and ev.transfer_id is not None:
+                        evt = ack_events.get(ev.transfer_id)
+                        if evt is not None:
+                            evt.set()
+                    elif ev.kind == "tx_audio" and ev.waveform is not None:
+                        time.sleep(0.35)  # half-duplex turnaround guard
+                        _transmit(ev.waveform, ev.tx_reason or "ctrl")
+                    elif ev.kind == "error":
+                        print(f"\n[RX ERROR] {ev.error}", flush=True)
+
+    print(
+        f"Acoustic Modem v3 Chat — you={session.sender_name} | "
+        f"profile={profile.name} | encrypted={'yes' if args.passphrase else 'no'}"
+    )
+    print("Type a message and press Enter to transmit. Press Ctrl+C or /quit to exit.\n")
+
+    rx_thread = threading.Thread(target=_rx_worker, daemon=True)
+    rx_thread.start()
+
+    try:
+        while not stop_event.is_set():
+            try:
+                line = input(f"{session.sender_name}> ").strip()
+            except EOFError:
+                break
+            if not line:
+                continue
+            if line in ("/quit", "/exit"):
+                break
+
+            # Carrier-sense: wait briefly if peer is currently transmitting
+            wait_start = time.monotonic()
+            while session.is_channel_busy and time.monotonic() - wait_start < 10.0:
+                time.sleep(0.1)
+
+            tid, chunks, waveform = session.prepare_send(line)
+            ev_ack = threading.Event()
+            ack_events[tid] = ev_ack
+
+            attempt = 1
+            delivered = False
+            while True:
+                dur = len(waveform) / profile.sample_rate
+                print(
+                    f"  [TX attempt {attempt}/{args.max_retries + 1}] "
+                    f"{len(chunks)} chunk(s), {dur:.1f}s...",
+                    flush=True,
+                )
+                _transmit(waveform, "message")
+                print(f"  [Waiting ACK up to {ack_timeout:.0f}s...]", flush=True)
+                if ev_ack.wait(timeout=ack_timeout) or session.is_delivered(tid):
+                    delivered = True
+                    break
+                retry_wave = session.build_retry_waveform(tid)
+                if retry_wave is None:
+                    break
+                attempt += 1
+                backoff = random.uniform(1.0, 2.5)
+                print(f"  [No ACK — retrying in {backoff:.1f}s...]", flush=True)
+                time.sleep(backoff)
+                waveform = retry_wave
+
+            ack_events.pop(tid, None)
+            print("  [✓ Delivered]" if delivered else "  [✗ Unconfirmed (no ACK)]", flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        rx_thread.join(timeout=2.0)
+        print("\nChat stopped.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     profile_choices = sorted(PROFILES)
     parser = argparse.ArgumentParser(
@@ -465,6 +621,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inbox directory shared with CLI (default: ./inbox)",
     )
 
+    # chat
+    p_chat = sub.add_parser(
+        "chat", help="Interactive half-duplex two-way acoustic chat with ACK/NACK"
+    )
+    p_chat.add_argument("--name", default=None, help="Your chat nickname (default: hostname)")
+    p_chat.add_argument(
+        "--profile",
+        choices=profile_choices,
+        default=DEFAULT_PROFILE,
+        help=f"Audio profile (default: {DEFAULT_PROFILE})",
+    )
+    p_chat.add_argument("-p", "--passphrase", default=None, help="Optional shared passphrase")
+    p_chat.add_argument("--input-device", default=None, help="Microphone device ID or name")
+    p_chat.add_argument("--output-device", default=None, help="Speaker device ID or name")
+    p_chat.add_argument("--amplitude", type=float, default=0.8, help="TX amplitude (default: 0.8)")
+    p_chat.add_argument("--max-retries", type=int, default=2, help="Max auto-retries (default: 2)")
+    p_chat.add_argument(
+        "--ack-timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for ACK before retrying",
+    )
+    p_chat.add_argument("--save-dir", default="./inbox", help="Inbox directory (default: ./inbox)")
+    p_chat.add_argument("--no-save", action="store_true", help="Disable saving chat messages")
+    p_chat.add_argument("--threshold", type=float, default=0.16, help="Sync threshold (default: 0.16)")
+
     return parser
 
 
@@ -485,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_decode_wav(args)
         if args.command == "web":
             return _cmd_web(args)
+        if args.command == "chat":
+            return _cmd_chat(args)
     except (
         ValueError,
         FileNotFoundError,

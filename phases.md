@@ -18,8 +18,8 @@ This document tracks all phases of the **Acoustic Modem** project:
 | **Phase 4** | Core v2 | CLI (`send`, `listen`, `devices`, `encode-wav`, `decode-wav`) & Field Testing | **Completed** (50 tests) | [phase4.md](phase4.md) |
 | **Phase 5** | Post-v2 | Local-Network Web App (Receiver UI with Listen Button & Message Storage) | **Completed** (55 tests) | [phase5.md](phase5.md) |
 | **Phase 6** | Post-v2 | Multi-Packet Chunking & Arbitrary File Transfer (> 1 KB payloads) | **Completed** (60 tests) | [phase6.md](phase6.md) |
-| **Phase 7** | Post-v2 | Interactive Two-Way Chat (Half-Duplex, Audio ACK/NACK & Auto-Retry) | **Next** | — |
-| **Phase 8** | Post-v2 | Rich Terminal UI (TUI with Live Audio Level, SNR & Message History) | Roadmap | — |
+| **Phase 7** | Post-v2 | Interactive Two-Way Chat (Half-Duplex, Audio ACK/NACK & Auto-Retry) | **Completed** (65 tests) | [phase7.md](phase7.md) |
+| **Phase 8** | Post-v2 | Rich Terminal UI (TUI with Live Audio Level, SNR & Message History) | **Next** | — |
 
 ---
 
@@ -86,7 +86,7 @@ This document tracks all phases of the **Acoustic Modem** project:
   - Segmented packet header (`message_id`, `chunk_index`, `total_chunks`, optional filename/MIME metadata).
   - Receiver-side chunk reassembly buffer with progress display and per-chunk FEC + whole-file SHA-256 verification.
 
-### Phase 7 — Interactive Two-Way Chat (Half-Duplex)
+### Phase 7 — Interactive Two-Way Chat (Half-Duplex) *(Completed)*
 - **Goal:** Enable two devices to hold a live offline back-and-forth conversation over air.
 - **Key Components:**
   - Node/device IDs and half-duplex turn-taking (mute local receiver while transmitting to avoid self-echo).

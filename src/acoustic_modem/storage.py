@@ -23,6 +23,7 @@ class StoredMessage:
     body_errors_corrected: int
     payload_type: str = "text"
     filename: str | None = None
+    sender: str | None = None
     saved_file: str | None = None
     size_bytes: int = 0
     sha256: str = ""
@@ -74,6 +75,7 @@ class MessageStore:
             body_errors_corrected=message.body_errors_corrected,
             payload_type=message.payload_type,
             filename=message.filename,
+            sender=message.sender,
             saved_file=saved_rel,
             size_bytes=size_bytes,
             sha256=message.sha256,
@@ -84,6 +86,8 @@ class MessageStore:
             jf.write(json.dumps(asdict(record), ensure_ascii=False) + "\n")
 
         flags = []
+        if record.sender:
+            flags.append(f"from={record.sender}")
         if record.encrypted:
             flags.append("encrypted")
         if record.compressed:

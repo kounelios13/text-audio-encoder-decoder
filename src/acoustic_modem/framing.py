@@ -20,9 +20,12 @@ MAX_TRANSFER_BYTES = 65536        # 64 KB default cap for multi-packet transfers
 
 PAYLOAD_TEXT = 0
 PAYLOAD_FILE = 1
+PAYLOAD_CHAT = 2
 
 FLAG_ENCRYPTED = 0x01
 FLAG_COMPRESSED = 0x02
+FLAG_ACK = 0x04
+FLAG_NACK = 0x08
 
 # v3 Header: version(1B), flags(1B), transfer_id(2B), chunk_idx(2B), total_chunks(2B), body_len(2B)
 HEADER_FORMAT = ">BBHHHH"
@@ -59,6 +62,14 @@ class FrameHeader:
     def is_compressed(self) -> bool:
         return bool(self.flags & FLAG_COMPRESSED)
 
+    @property
+    def is_ack(self) -> bool:
+        return bool(self.flags & FLAG_ACK)
+
+    @property
+    def is_nack(self) -> bool:
+        return bool(self.flags & FLAG_NACK)
+
 
 @dataclass(frozen=True)
 class ChunkProgress:
@@ -82,9 +93,10 @@ class DecodedMessage:
     compressed: bool
     header_errors_corrected: int
     body_errors_corrected: int
-    payload_type: str = "text"  # "text" or "file"
+    payload_type: str = "text"  # "text", "file", or "chat"
     data: bytes = b""
     filename: str | None = None
+    sender: str | None = None
     sha256: str = ""
     total_chunks: int = 1
 
@@ -128,7 +140,7 @@ def _unpack_envelope(blob: bytes) -> tuple[int, str | None, bytes, str]:
     if len(blob) < min_len:
         raise FramingError("Transfer envelope truncated")
     payload_type, name_len = struct.unpack(">BH", blob[:3])
-    if payload_type not in (PAYLOAD_TEXT, PAYLOAD_FILE):
+    if payload_type not in (PAYLOAD_TEXT, PAYLOAD_FILE, PAYLOAD_CHAT):
         raise FramingError(f"Unknown payload_type {payload_type}")
     name_end = 3 + name_len
     digest_end = name_end + SHA256_LEN
@@ -379,6 +391,84 @@ def encode_file_transfer(
     )
 
 
+def encode_chat_transfer(
+    text: str,
+    sender: str | None,
+    profile: AudioProfile,
+    passphrase: str | None = None,
+    max_bytes: int = MAX_TRANSFER_BYTES,
+    transfer_id: int | None = None,
+) -> tuple[int, list[bytes]]:
+    """Encode a chat message with optional encrypted sender nickname."""
+    tid = (
+        transfer_id & 0xFFFF
+        if transfer_id is not None
+        else int.from_bytes(os.urandom(2), "big")
+    )
+    clean_sender = sender.strip()[:64] if sender else None
+    chunks = encode_transfer(
+        text.encode("utf-8"),
+        profile,
+        payload_type=PAYLOAD_CHAT,
+        filename=clean_sender,
+        passphrase=passphrase,
+        max_bytes=max_bytes,
+        transfer_id=tid,
+    )
+    return tid, chunks
+
+
+def encode_ack_frame(transfer_id: int) -> bytes:
+    """Build a compact 18-byte header-only ACK control frame for `transfer_id`."""
+    header_raw = struct.pack(
+        HEADER_FORMAT,
+        PROTOCOL_VERSION,
+        FLAG_ACK,
+        transfer_id & 0xFFFF,
+        0,
+        1,
+        0,
+    )
+    return bytes(RSCodec(HEADER_RS_NSYM).encode(header_raw))
+
+
+def encode_nack_frame(
+    transfer_id: int,
+    missing_chunks: list[int],
+    profile: AudioProfile,
+) -> bytes:
+    """Build a NACK control frame listing missing `uint16` chunk indices."""
+    if not missing_chunks:
+        raise ValueError("missing_chunks must not be empty")
+    unique_missing = sorted({idx & 0xFFFF for idx in missing_chunks})
+    raw_list = b"".join(struct.pack(">H", idx) for idx in unique_missing)
+    return _encode_single_chunk_frame(
+        chunk_plain=raw_list,
+        profile=profile,
+        flags=FLAG_NACK,
+        transfer_id=transfer_id,
+        chunk_index=0,
+        total_chunks=1,
+    )
+
+
+def decode_nack_body(
+    body_bytes: bytes,
+    header: FrameHeader,
+    profile: AudioProfile,
+) -> list[int]:
+    """Decode missing chunk indices from a NACK control frame body."""
+    if not header.is_nack:
+        raise FramingError("Frame header is not a NACK control frame")
+    raw_list, _ = decode_chunk_body(body_bytes, header, profile)
+    if len(raw_list) == 0 or len(raw_list) % 2 != 0:
+        raise FramingError(f"Invalid NACK payload length: {len(raw_list)}")
+    return [
+        struct.unpack(">H", raw_list[i : i + 2])[0]
+        for i in range(0, len(raw_list), 2)
+    ]
+
+
 def encode_frame(
     text: str,
     profile: AudioProfile,
@@ -490,20 +580,22 @@ def _finalize_stream(
         envelope = payload
 
     ptype, filename, raw_data, sha256_hex = _unpack_envelope(envelope)
-    if ptype == PAYLOAD_TEXT:
+    if ptype in (PAYLOAD_TEXT, PAYLOAD_CHAT):
         try:
             text = raw_data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise FramingError(f"UTF-8 decoding failed: {exc}") from exc
+        is_chat = ptype == PAYLOAD_CHAT
         return DecodedMessage(
             text=text,
             encrypted=is_encrypted,
             compressed=is_compressed,
             header_errors_corrected=header_errors,
             body_errors_corrected=body_errors,
-            payload_type="text",
+            payload_type="chat" if is_chat else "text",
             data=raw_data,
-            filename=filename,
+            filename=None if is_chat else filename,
+            sender=filename if is_chat else None,
             sha256=sha256_hex,
             total_chunks=total_chunks,
         )
@@ -621,6 +713,13 @@ class TransferAssembler:
         if len(self._completed) > self._max_completed:
             self._completed.popitem(last=False)
         return progress, message
+
+    def missing_chunks(self, transfer_id: int) -> list[int]:
+        """Return sorted missing chunk indices for an active incomplete transfer."""
+        state = self._active.get(transfer_id)
+        if state is None:
+            return []
+        return [i for i in range(state.total_chunks) if i not in state.chunks]
 
 
 def decode_body(

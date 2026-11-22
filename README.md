@@ -1,8 +1,8 @@
 # Text-to-Audio Encoder & Decoder (`acoustic-modem`)
 
-An offline laptop-to-laptop text-to-audio communication tool for **Linux** and **Windows 10/11**, engineered for noisy rooms (2–5+ m).
+An offline laptop-to-laptop text & file communication tool for **Linux** and **Windows 10/11**, engineered for noisy rooms (2–5+ m).
 
-- **v2 (`src/acoustic_modem/`)** — *Phases 1–6 complete (Protocol v3)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, unified multi-packet chunking for large text & arbitrary binary files (up to 64 KB) with `--repeat N` redundancy and SHA-256 verification, balanced Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption (including encrypted filenames), real-time speaker/microphone streaming, inbox & file persistence, full CLI, and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
+- **v2 (`src/acoustic_modem/`)** — *Phases 1–7 complete (Protocol v3)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, unified multi-packet chunking for large text & arbitrary binary files (up to 64 KB) with `--repeat N` redundancy and SHA-256 verification, **interactive two-way half-duplex chat** with compact audio ACK/NACK & selective chunk retries, balanced Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox & file persistence, full CLI, and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
@@ -44,9 +44,8 @@ acoustic-modem devices
 ```bash
 acoustic-modem listen --profile audible-robust --passphrase "shared-secret" --save-dir ./inbox
 ```
-- Displays a live microphone level bar, sync SNR, header/FEC status, and decoded messages.
-- Automatically saves every received message to `./inbox/messages.jsonl` and `./inbox/messages.txt` (pass `--no-save` to disable).
-- Press `Ctrl+C` to stop.
+- Displays a live microphone level bar, sync SNR, chunk progress, header/FEC status, and decoded messages/files.
+- Automatically saves received messages to `./inbox/messages.jsonl` & `./inbox/messages.txt`, and binary files to `./inbox/files/` (pass `--no-save` to disable).
 
 ### 3. Sender — Transmit Text or Any File Over Speaker
 ```bash
@@ -62,7 +61,7 @@ acoustic-modem send --file photo.png --profile audible-robust --repeat 2 --passp
 # Encode text or file to 16-bit PCM WAV
 acoustic-modem encode-wav "Hello world" -o message.wav --profile audible-robust -p "secret"
 
-# Decode WAV back to text (supports mono/stereo and auto-resampling)
+# Decode WAV back to text or binary file (supports mono/stereo and auto-resampling)
 acoustic-modem decode-wav message.wav --profile audible-robust -p "secret" -o decoded.txt --save-dir ./inbox
 ```
 
@@ -74,9 +73,21 @@ acoustic-modem web
 # Local network with microphone access (auto-generates self-signed TLS cert)
 acoustic-modem web --host 0.0.0.0 --port 8443 --https --save-dir ./inbox
 ```
-Open the printed URL on your laptop or phone to access the 2-tab UI:
-- **Listen & Inbox:** Start/Stop browser microphone listening, live dBFS level bar & sync/FEC log, WAV upload decode, and shared `./inbox` viewer + TXT/JSONL export.
-- **Send:** Type text or load a `.txt` file, play encoded audio over the browser speaker, or download a `.wav` file.
+Open the printed URL on your laptop or phone to access the 3-tab UI:
+- **Listen & Inbox:** Mic selector, Start/Stop listening, live dBFS bar, multi-chunk progress bar, WAV upload decode, and shared `./inbox` viewer with **Download File** & TXT/JSONL export.
+- **Send:** Speaker selector, text or any-file upload (≤ 64 KB), chunk repeat (`1x–3x`), Play Audio, and Download WAV.
+- **Chat:** Half-duplex two-way acoustic chat with encrypted nicknames, automatic audio ACK/NACK, and TX self-echo muting.
+
+### 6. Interactive Two-Way Chat (CLI)
+```bash
+# Laptop A
+acoustic-modem chat --name Alice --profile audible-fast --passphrase "shared-secret"
+
+# Laptop B (or open the Chat tab in the Web App on a phone!)
+acoustic-modem chat --name Bob --profile audible-fast --passphrase "shared-secret"
+```
+- Automatically mutes the local microphone while transmitting (+ `0.4 s` reverb cooldown).
+- Sends compact header-only audio ACKs (`18 B`) on delivery and selective NACKs for missing chunks, with automatic retry and live `✓ Delivered` / `✗ Unconfirmed` status.
 
 ---
 
@@ -84,14 +95,7 @@ Open the printed URL on your laptop or phone to access the 2-tab UI:
 
 > **Important (Windows 11 & Linux):** OS-level microphone **Noise Suppression / Voice Clarity / Acoustic Echo Cancellation** often treats FSK tones as background noise and filters them out. On Windows 11, open **Sound Settings → Microphone → Audio Enhancements → Off** for best range.
 
-### Testing on a Single Machine (No Second Laptop Needed)
-- **Linux (PipeWire / PulseAudio):**
-  ```bash
-  pactl load-module module-null-sink sink_name=virtual_air
-  ```
-  Point `send` to `virtual_air` and `listen` to `virtual_air.monitor` (using `--device` or **qpwgraph** / **Helvum** / **pavucontrol**).
-- **Windows 10/11:** Install **VB-Cable** (routes `CABLE Input` → `CABLE Output`) or **VoiceMeeter** (also lets you mix background noise live).
-- **Phone Playback:** Generate a `.wav` with `encode-wav`, play it from your phone 2–5 m away, and decode it live with `listen`.
+See [testing.md](testing.md) for single-device speaker→mic tests, Linux PipeWire/PulseAudio virtual loopback, Windows 10/11 `VB-Cable`/`VoiceMeeter`, WAV round-trips, and LAN web testing.
 
 ---
 
@@ -108,39 +112,21 @@ All profiles run at `48,000 Hz` mono float32 and use **2x dual-tone frequency di
 | `ultrasonic` | Dual-tone 2-FSK | `(17400, 18400)`, `(17900, 18900)` | `60 ms + 20 ms` | `64` (32 B/block) | `8` | Near-inaudible, short range |
 
 ### Protocol & DSP Stack
-- **Framing & FEC (`framing.py`):** Protocol v3 unified chunked transfers up to **64 KB** (text or arbitrary binary files), privacy-preserving inner envelope (payload type + sanitized filename + SHA-256 compressed & encrypted once per transfer), `18 B` RS-protected header (recovers up to 4 corrupted bytes), balanced Reed-Solomon FEC per chunk, matrix byte interleaving, and `TransferAssembler` deduplication for `--repeat N`.
+- **Framing & FEC (`framing.py`):** Protocol v3 unified chunked transfers up to **64 KB** (text, binary files, and chat), privacy-preserving inner envelope (payload type + sanitized filename/sender + SHA-256 compressed & encrypted once per transfer), `18 B` RS-protected header (recovers up to 4 corrupted bytes), compact ACK/NACK control frames, balanced Reed-Solomon FEC per chunk, matrix byte interleaving, and `TransferAssembler` deduplication.
 - **Encryption (`crypto.py`):** Optional AES-256-GCM with `scrypt` key derivation (`16 B salt || 12 B nonce || ciphertext + 16 B tag`).
 - **DSP (`dsp.py`):** Causal 4th-order Butterworth bandpass filter, Linear FM sync chirp with gain/phase-invariant Hilbert matched-filter detector, dual-tone FSK demodulator with reverb-tail trimming and ±1 ms clock-drift tracking.
-- **Audio & Storage (`audio_io.py`, `storage.py`):** `sounddevice` I/O, WAV fallback, `StreamingReceiver` state machine (`LISTENING -> HEADER_WAIT -> BODY_WAIT`), and `MessageStore` (`messages.jsonl` + `messages.txt`).
-
-### Python API Example
-
-```python
-from acoustic_modem import decode_audio_buffer, encode_frame, get_profile, modulate_frame
-
-profile = get_profile("audible-robust")
-frame = encode_frame("Meet at 18:00", profile, passphrase="shared-secret")
-waveform = modulate_frame(frame, profile)
-
-msg, sync = decode_audio_buffer(waveform, profile, passphrase="shared-secret")
-print(msg.text, f"(SNR={sync.snr_db:.1f} dB, FEC={msg.body_errors_corrected} B)")
-```
+- **Chat ARQ (`chat.py`):** Hardware-independent `ChatSession` managing half-duplex Stop-and-Wait ARQ, automatic ACKs, selective NACK retries, and self-echo filtering.
+- **Audio & Storage (`audio_io.py`, `storage.py`):** `sounddevice` I/O, WAV fallback, `StreamingReceiver` state machine, and `MessageStore` (`messages.jsonl`, `messages.txt`, `files/`).
 
 ### Running Tests
 
 ```bash
 pytest -v
 ```
-Includes unit tests for crypto, framing/FEC, CLI, streaming receiver, WAV resampling, AWGN/pink noise, ±100 ppm clock drift, 150 ms burst-noise claps, and `pyroomacoustics` 3D room simulations (1 m, 2 m, and 4.5 m reverberant noisy rooms).
 
 ### Roadmap Docs
 - [phases.md](phases.md) — Master 8-phase roadmap (Core v2 + Post-v2 expansions).
-- [phase1.md](phase1.md) — Phase 1 spec & single-device testing strategies.
-- [phase2.md](phase2.md) — Phase 2 DSP engine & `pyroomacoustics` room simulation.
-- [phase3.md](phase3.md) — Phase 3 audio I/O, streaming receiver & storage.
-- [phase4.md](phase4.md) — Phase 4 CLI application & verification.
-- [phase5.md](phase5.md) — Phase 5 local-network web app blueprint.
-- [phase6.md](phase6.md) — Phase 6 Protocol v3 multi-packet chunking & file transfer blueprint.
+- [phase1.md](phase1.md) – [phase7.md](phase7.md) — Detailed blueprints for Phases 1–7.
 - [testing.md](testing.md) — Single-device, virtual loopback, WAV, and web testing commands.
 
 ---

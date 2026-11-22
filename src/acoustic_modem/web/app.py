@@ -1,5 +1,6 @@
 """FastAPI application for the Acoustic Modem v2 local-network web UI."""
 
+import base64
 from dataclasses import asdict
 import io
 import json
@@ -26,6 +27,7 @@ from pydantic import BaseModel, Field
 from scipy.signal import resample_poly
 
 from ..audio_io import AudioIOError, StreamingReceiver, read_wav
+from ..chat import ChatSession
 from ..crypto import DecryptionError
 from ..dsp import DSPError, decode_audio_buffer, modulate_transfer
 from ..framing import (
@@ -383,6 +385,180 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
                         await _emit_events(receiver.flush())
                     elif ctype == "stop":
                         await _emit_events(receiver.flush())
+                        break
+        except WebSocketDisconnect:
+            return
+
+    @app.websocket("/ws/chat")
+    async def ws_chat(ws: WebSocket) -> None:
+        await ws.accept()
+        try:
+            init_raw = await ws.receive_text()
+            init = json.loads(init_raw)
+            if init.get("type") != "start":
+                await ws.send_json({"type": "error", "message": "Expected 'start' frame"})
+                await ws.close()
+                return
+
+            profile = get_profile(init.get("profile", DEFAULT_PROFILE))
+            sender_name = init.get("sender") or None
+            passphrase = init.get("passphrase") or None
+            client_sr = int(init.get("sample_rate", profile.sample_rate))
+            save_enabled = bool(init.get("save", True))
+            warmup_s = max(0.0, float(init.get("warmup_s", 0.0)))
+            max_retries = int(init.get("max_retries", 2))
+        except Exception as exc:
+            await ws.send_json({"type": "error", "message": f"Invalid start config: {exc}"})
+            await ws.close()
+            return
+
+        session = ChatSession(
+            profile=profile,
+            sender_name=sender_name,
+            passphrase=passphrase,
+            max_retries=max_retries,
+        )
+        warmup_remaining = int(round(warmup_s * profile.sample_rate))
+        last_level_sent = 0.0
+
+        async def _emit_chat_events(events) -> None:
+            for ev in events:
+                if ev.kind == "incoming" and ev.message is not None and ev.sync is not None:
+                    stored = (
+                        store.save(ev.message, ev.sync, profile.name)
+                        if save_enabled
+                        else None
+                    )
+                    await ws.send_json(
+                        {
+                            "type": "incoming",
+                            "transfer_id": f"{ev.transfer_id:04X}",
+                            "sender": ev.sender or "Peer",
+                            "text": ev.text or "",
+                            "snr_db": round(ev.sync.snr_db, 2),
+                            "stored": asdict(stored) if stored else None,
+                        }
+                    )
+                elif ev.kind == "ack" and ev.transfer_id is not None:
+                    await ws.send_json(
+                        {
+                            "type": "ack",
+                            "transfer_id": f"{ev.transfer_id:04X}",
+                            "status": "delivered",
+                        }
+                    )
+                elif ev.kind == "nack" and ev.transfer_id is not None:
+                    await ws.send_json(
+                        {
+                            "type": "nack",
+                            "transfer_id": f"{ev.transfer_id:04X}",
+                            "missing_chunks": list(ev.missing_chunks),
+                        }
+                    )
+                elif ev.kind == "tx_audio" and ev.waveform is not None and ev.transfer_id is not None:
+                    wav_bytes = _samples_to_wav_bytes(ev.waveform, profile.sample_rate)
+                    await ws.send_json(
+                        {
+                            "type": "tx_audio",
+                            "transfer_id": f"{ev.transfer_id:04X}",
+                            "reason": ev.tx_reason or "ctrl",
+                            "delay_ms": 350 if ev.tx_reason in ("ack", "nack") else 0,
+                            "duration_s": round(len(ev.waveform) / profile.sample_rate, 2),
+                            "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                        }
+                    )
+                elif ev.kind == "error":
+                    await ws.send_json({"type": "error", "message": ev.error or "Chat error"})
+
+        await ws.send_json(
+            {
+                "type": "ready",
+                "sender": session.sender_name,
+                "profile": profile.name,
+            }
+        )
+
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    break
+
+                if msg.get("bytes") is not None:
+                    raw = msg["bytes"]
+                    if not raw:
+                        continue
+                    chunk = np.frombuffer(raw, dtype="<f4").astype(np.float64)
+                    if client_sr != profile.sample_rate and chunk.size > 0:
+                        g = math.gcd(profile.sample_rate, client_sr)
+                        chunk = resample_poly(
+                            chunk, profile.sample_rate // g, client_sr // g
+                        )
+                    chunk_f32 = chunk.astype(np.float32)
+                    if warmup_remaining > 0:
+                        if len(chunk_f32) <= warmup_remaining:
+                            warmup_remaining -= len(chunk_f32)
+                            continue
+                        chunk_f32 = chunk_f32[warmup_remaining:]
+                        warmup_remaining = 0
+
+                    events = session.feed_audio(chunk_f32)
+                    now = time.monotonic()
+                    if now - last_level_sent >= 0.2:
+                        last_level_sent = now
+                        await ws.send_json(
+                            {"type": "level", "dbfs": round(session.last_rms_dbfs, 1)}
+                        )
+                    await _emit_chat_events(events)
+
+                elif msg.get("text") is not None:
+                    ctrl = json.loads(msg["text"])
+                    ctype = ctrl.get("type")
+                    if ctype == "send":
+                        text = str(ctrl.get("text", "")).strip()
+                        if not text:
+                            continue
+                        tid, chunks, waveform = session.prepare_send(text)
+                        wav_bytes = _samples_to_wav_bytes(waveform, profile.sample_rate)
+                        await ws.send_json(
+                            {
+                                "type": "tx_audio",
+                                "transfer_id": f"{tid:04X}",
+                                "reason": "message",
+                                "text": text,
+                                "chunks": len(chunks),
+                                "delay_ms": 0,
+                                "duration_s": round(len(waveform) / profile.sample_rate, 2),
+                                "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                            }
+                        )
+                    elif ctype == "retry":
+                        tid = int(str(ctrl.get("transfer_id", "0")), 16)
+                        retry_wave = session.build_retry_waveform(tid)
+                        if retry_wave is not None:
+                            wav_bytes = _samples_to_wav_bytes(retry_wave, profile.sample_rate)
+                            await ws.send_json(
+                                {
+                                    "type": "tx_audio",
+                                    "transfer_id": f"{tid:04X}",
+                                    "reason": "timeout_retry",
+                                    "delay_ms": 0,
+                                    "duration_s": round(len(retry_wave) / profile.sample_rate, 2),
+                                    "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                                }
+                            )
+                        else:
+                            await ws.send_json(
+                                {
+                                    "type": "status",
+                                    "transfer_id": f"{tid:04X}",
+                                    "status": "unconfirmed",
+                                }
+                            )
+                    elif ctype == "flush":
+                        await _emit_chat_events(session.flush())
+                    elif ctype == "stop":
+                        await _emit_chat_events(session.flush())
                         break
         except WebSocketDisconnect:
             return
