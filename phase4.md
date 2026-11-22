@@ -1,6 +1,6 @@
 # Acoustic Modem v2 — Phase 4 Blueprint (CLI Application & Real-World Testing)
 
-> **Prerequisites:** Phases 1–3 complete (`profiles.py`, `crypto.py`, `framing.py`, `dsp.py`, `audio_io.py`, `storage.py`, 47/47 tests passing).  
+> **Status:** **Completed** — `cli.py` and `tests/test_cli.py` implemented; `50/50` tests passing (`pytest -v`) and `acoustic-modem` console script verified.  
 > **Goal of Phase 4:** Ship the complete `acoustic-modem` CLI for **Linux and Windows 10/11**, completing Core v2 so users can transmit and receive offline text messages over speakers/microphones or WAV files.
 
 ---

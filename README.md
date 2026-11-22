@@ -1,21 +1,21 @@
 # Text-to-Audio Encoder & Decoder (`acoustic-modem`)
 
-An offline text-to-audio communication tool. This repository contains:
+An offline laptop-to-laptop text-to-audio communication tool for **Linux** and **Windows 10/11**, engineered for noisy rooms (2–5+ m).
 
-- **v2 (`src/acoustic_modem/`)** — *In progress (Phases 1–3 complete)*: A cross-platform (Linux & Windows 10/11) laptop-to-laptop acoustic communicator designed for noisy rooms (2–5+ m), with configurable dual-tone audible/ultrasonic profiles, chirp synchronization, Reed-Solomon FEC, burst-error interleaving, optional AES-256-GCM passphrase encryption, streaming audio I/O, and inbox persistence.
+- **v2 (`src/acoustic_modem/`)** — *Core v2 complete (Phases 1–4)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, balanced multi-block Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox auto-save, and full CLI.
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
 
-## v2 Setup (Linux & Windows 10/11)
+## Installation (Linux & Windows 10/11)
 
 ### Requirements
 - Python 3.10+
-- On **Linux**, install PortAudio for real-time audio (used in Phase 3+):
+- **Linux:** Install PortAudio for live speaker/mic audio:
   ```bash
   sudo apt install libportaudio2
   ```
-- On **Windows 10/11**, `sounddevice` ships with PortAudio bundled—no extra system install needed.
+- **Windows 10/11:** `sounddevice` ships with PortAudio bundled—no extra system install needed.
 
 ### Install in a Virtual Environment
 
@@ -33,77 +33,85 @@ pip install -e ".[dev]"
 
 ---
 
-## v2 Implemented Components
+## CLI Quickstart (`acoustic-modem`)
 
-### Phase 1 — Profiles, Framing, FEC & Encryption
-
-#### Audio Profiles (`acoustic_modem.profiles`)
-
-All profiles target `48,000 Hz` mono float32 (native rate on Windows WASAPI and Linux PipeWire/PulseAudio) and use **2x dual-tone frequency diversity** (each symbol transmits two widely-spaced orthogonal tones to defeat room multipath comb-filtering notches).
-
-| Profile | Modulation | Symbol Tone Pairs (Hz) | Symbol + Guard | RS Parity (`nsym`) | Interleave Depth | Intended Use |
-| --- | --- | --- | --- | --- | --- | --- |
-| `audible-robust` *(default)* | Dual-tone 4-FSK | `(1150, 2250)`, `(1400, 2500)`, `(1650, 2750)`, `(1900, 3000)` | `60 ms + 20 ms` | `64` (corrects 32 B/block) | `8` | Noisy rooms, 2–5+ m |
-| `audible-fast` | Dual-tone 4-FSK | `(1500, 3000)`, `(1850, 3350)`, `(2200, 3700)`, `(2550, 4050)` | `30 ms + 10 ms` | `32` (corrects 16 B/block) | `4` | Quiet / close range |
-| `ultrasonic` | Dual-tone 2-FSK | `(17400, 18400)`, `(17900, 18900)` | `60 ms + 20 ms` | `64` (corrects 32 B/block) | `8` | Near-inaudible, short range |
-
-#### Frame Format & Error Correction (`acoustic_modem.framing`)
-
-```text
-+-----------------------------------+------------------------------------------+
-| Protected Header (10 B)           | Interleaved RS-Encoded Body (N B)        |
-| version (1B) + flags (1B) +       | Balanced RS codewords over:              |
-| body_len (2B) + RS parity (6B)    |   optional zlib -> AES-256-GCM OR CRC32  |
-+-----------------------------------+------------------------------------------+
+### 1. List Audio Devices
+```bash
+acoustic-modem devices
 ```
 
-- **Max payload:** 1024 UTF-8 bytes.
-- **Smart compression:** Applies `zlib` (level 9) only when it strictly reduces payload size.
-- **Balanced multi-block Reed-Solomon FEC:** Splits payloads spanning multiple 255-byte RS codewords evenly across blocks (zero extra overhead) and applies zero-padding matrix byte interleaving so burst noise is spread across codewords.
-- **Header protection:** The 4-byte header has 6 RS parity bytes (recovers up to 3 corrupted header bytes).
+### 2. Receiver — Continuous Microphone Listener
+```bash
+acoustic-modem listen --profile audible-robust --passphrase "shared-secret" --save-dir ./inbox
+```
+- Displays a live microphone level bar, sync SNR, header/FEC status, and decoded messages.
+- Automatically saves every received message to `./inbox/messages.jsonl` and `./inbox/messages.txt` (pass `--no-save` to disable).
+- Press `Ctrl+C` to stop.
 
-#### Optional Encryption (`acoustic_modem.crypto`)
+### 3. Sender — Transmit Text Over Speaker
+```bash
+# Inline text
+acoustic-modem send "Meet at 18:00" --profile audible-robust --passphrase "shared-secret"
 
-- **Cipher:** AES-256-GCM (12-byte random nonce, 16-byte authentication tag).
-- **KDF:** `scrypt` (`salt`: 16 random bytes, `n=16384`, `r=8`, `p=1`).
-- **Wire layout:** `salt (16 B) || nonce (12 B) || ciphertext + tag`.
+# From a UTF-8 text file (up to 1024 bytes)
+acoustic-modem send --file note.txt --profile audible-fast --device 3
+```
+
+### 4. Offline WAV Mode (Testing & Phone Playback)
+```bash
+# Encode text or file to 16-bit PCM WAV
+acoustic-modem encode-wav "Hello world" -o message.wav --profile audible-robust -p "secret"
+
+# Decode WAV back to text (supports mono/stereo and auto-resampling)
+acoustic-modem decode-wav message.wav --profile audible-robust -p "secret" -o decoded.txt --save-dir ./inbox
+```
 
 ---
 
-### Phase 2 — Physical-Layer DSP Engine (`acoustic_modem.dsp`)
+## OS Audio Tips & Single-Device Testing
 
-- **Frontend Bandpass Filter:** Causal 4th-order Butterworth bandpass (`design_bandpass`, `apply_bandpass`) matched to the active profile.
-- **Chirp Synchronization:** Linear FM up-chirp (`generate_chirp`) detected via normalized FFT matched filtering with the Hilbert analytic envelope (`detect_chirp`), making sync invariant to gain/AGC, carrier phase shifts, and fractional-sample delays.
-- **Dual-Tone FSK Modulator & Demodulator:** `modulate_frame` / `demodulate_bytes` / `decode_audio_buffer` with guard intervals, reverb-tail leading-edge trimming, and periodic ±1 ms clock-drift timing tracking.
-- **Channel Simulation (`tests/test_channel_sim.py`):** Verified against AWGN (`0–10 dB` SNR), pink noise, `±100 ppm` clock drift, `150 ms` burst-noise claps, and `pyroomacoustics` 3D rooms (`2 m` moderate, `4.5 m` reverberant `rt60=0.55 s` at `3 dB` SNR, and `1 m` `audible-fast`/`ultrasonic`).
+> **Important (Windows 11 & Linux):** OS-level microphone **Noise Suppression / Voice Clarity / Acoustic Echo Cancellation** often treats FSK tones as background noise and filters them out. On Windows 11, open **Sound Settings → Microphone → Audio Enhancements → Off** for best range.
 
-### Phase 3 — Audio I/O, Streaming Receiver & Storage (`acoustic_modem.audio_io`, `acoustic_modem.storage`)
+### Testing on a Single Machine (No Second Laptop Needed)
+- **Linux (PipeWire / PulseAudio):**
+  ```bash
+  pactl load-module module-null-sink sink_name=virtual_air
+  ```
+  Point `send` to `virtual_air` and `listen` to `virtual_air.monitor` (using `--device` or **qpwgraph** / **Helvum** / **pavucontrol**).
+- **Windows 10/11:** Install **VB-Cable** (routes `CABLE Input` → `CABLE Output`) or **VoiceMeeter** (also lets you mix background noise live).
+- **Phone Playback:** Generate a `.wav` with `encode-wav`, play it from your phone 2–5 m away, and decode it live with `listen`.
 
-- **Cross-Platform Audio I/O:** Lazy `sounddevice` wrapper (`list_audio_devices`, `play_audio`, `listen_microphone`) plus WAV file fallback (`write_wav`, `read_wav`) with automatic stereo-to-mono downmix and polyphase resampling.
-- **Continuous Streaming Receiver (`StreamingReceiver`):** Hardware-independent state machine (`LISTENING -> HEADER_WAIT -> BODY_WAIT`) with persistent causal Butterworth SOS filter state across chunk boundaries, rolling chirp sync, automatic error recovery, and live `last_rms_dbfs` level tracking.
-- **Inbox Persistence (`MessageStore`):** Automatically saves decoded messages with UTC timestamp, profile, SNR, encryption/compression flags, and FEC stats to `messages.jsonl` and human-readable `messages.txt`.
+---
 
-### Python API Usage (Phases 1–3)
+## Technical Overview
+
+### Audio Profiles (`acoustic_modem.profiles`)
+
+All profiles run at `48,000 Hz` mono float32 and use **2x dual-tone frequency diversity** (each symbol transmits two widely-spaced orthogonal tones to defeat room multipath comb-filtering notches).
+
+| Profile | Modulation | Symbol Tone Pairs (Hz) | Symbol + Guard | RS Parity (`nsym`) | Interleave Depth | Best Use Case |
+| --- | --- | --- | --- | --- | --- | --- |
+| `audible-robust` *(default)* | Dual-tone 4-FSK | `(1150, 2250)`, `(1400, 2500)`, `(1650, 2750)`, `(1900, 3000)` | `60 ms + 20 ms` | `64` (32 B/block) | `8` | Noisy rooms, 2–5+ m |
+| `audible-fast` | Dual-tone 4-FSK | `(1500, 3000)`, `(1850, 3350)`, `(2200, 3700)`, `(2550, 4050)` | `30 ms + 10 ms` | `32` (16 B/block) | `4` | Quiet / close range |
+| `ultrasonic` | Dual-tone 2-FSK | `(17400, 18400)`, `(17900, 18900)` | `60 ms + 20 ms` | `64` (32 B/block) | `8` | Near-inaudible, short range |
+
+### Protocol & DSP Stack
+- **Framing & FEC (`framing.py`):** Up to 1024 UTF-8 bytes, smart `zlib` compression, 10-byte RS-protected header (recovers up to 3 corrupted bytes), balanced multi-block Reed-Solomon FEC, and zero-padding matrix byte interleaving.
+- **Encryption (`crypto.py`):** Optional AES-256-GCM with `scrypt` key derivation (`16 B salt || 12 B nonce || ciphertext + 16 B tag`).
+- **DSP (`dsp.py`):** Causal 4th-order Butterworth bandpass filter, Linear FM sync chirp with gain/phase-invariant Hilbert matched-filter detector, dual-tone FSK demodulator with reverb-tail trimming and ±1 ms clock-drift tracking.
+- **Audio & Storage (`audio_io.py`, `storage.py`):** `sounddevice` I/O, WAV fallback, `StreamingReceiver` state machine (`LISTENING -> HEADER_WAIT -> BODY_WAIT`), and `MessageStore` (`messages.jsonl` + `messages.txt`).
+
+### Python API Example
 
 ```python
-from acoustic_modem import (
-    decode_audio_buffer,
-    encode_frame,
-    get_profile,
-    modulate_frame,
-)
+from acoustic_modem import decode_audio_buffer, encode_frame, get_profile, modulate_frame
 
 profile = get_profile("audible-robust")
-
-# Encode & modulate into a 48 kHz float32 audio waveform
 frame = encode_frame("Meet at 18:00", profile, passphrase="shared-secret")
 waveform = modulate_frame(frame, profile)
 
-# Demodulate & decode back into verified text
 msg, sync = decode_audio_buffer(waveform, profile, passphrase="shared-secret")
-print(msg.text)                   # "Meet at 18:00"
-print(sync.snr_db)                # Sync SNR in dB
-print(msg.body_errors_corrected)  # RS-corrected byte count
+print(msg.text, f"(SNR={sync.snr_db:.1f} dB, FEC={msg.body_errors_corrected} B)")
 ```
 
 ### Running Tests
@@ -111,13 +119,14 @@ print(msg.body_errors_corrected)  # RS-corrected byte count
 ```bash
 pytest -v
 ```
+Includes unit tests for crypto, framing/FEC, CLI, streaming receiver, WAV resampling, AWGN/pink noise, ±100 ppm clock drift, 150 ms burst-noise claps, and `pyroomacoustics` 3D room simulations (1 m, 2 m, and 4.5 m reverberant noisy rooms).
 
 ### Roadmap Docs
 - [phases.md](phases.md) — Master 8-phase roadmap (Core v2 + Post-v2 expansions).
-- [phase1.md](phase1.md) — v2 architecture, Phase 1 specification, and single-device testing strategies.
-- [phase2.md](phase2.md) — Phase 2 DSP engine & `pyroomacoustics` noisy-room simulation blueprint.
-- [phase3.md](phase3.md) — Phase 3 cross-platform audio I/O, streaming listener, and message storage blueprint.
-- [phase4.md](phase4.md) — Phase 4 CLI application & real-world testing blueprint.
+- [phase1.md](phase1.md) — Phase 1 spec & single-device testing strategies.
+- [phase2.md](phase2.md) — Phase 2 DSP engine & `pyroomacoustics` room simulation.
+- [phase3.md](phase3.md) — Phase 3 audio I/O, streaming receiver & storage.
+- [phase4.md](phase4.md) — Phase 4 CLI application & verification.
 
 ---
 
@@ -126,12 +135,7 @@ pytest -v
 [main.py](main.py) is a standalone, zero-dependency Python standard-library BFSK WAV encoder/decoder (`44100 Hz`, `1200 Hz` / `2200 Hz`, `50 ms/bit`, CRC32).
 
 ```bash
-# Encode text directly
 python main.py encode "Hello, world!" -o message.wav
-
-# Encode a text file
 python main.py encode-file sample.txt -o sample.wav
-
-# Decode a WAV file
 python main.py decode sample.wav -o decoded.txt
 ```

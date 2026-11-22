@@ -15,8 +15,8 @@ This document tracks all phases of the **Acoustic Modem** project:
 | **Phase 1** | Core v2 | Scaffold, Audio Profiles, Framing, Balanced RS-FEC, Interleaving & AES-256-GCM | **Completed** (20 tests) | [phase1.md](phase1.md) |
 | **Phase 2** | Core v2 | DSP Engine (Bandpass, Chirp Sync, Dual-Tone FSK) & `pyroomacoustics` 3D Room Sim | **Completed** (38 tests) | [phase2.md](phase2.md) |
 | **Phase 3** | Core v2 | Cross-Platform Audio I/O (`sounddevice`), WAV Fallback, Streaming Receiver & Storage | **Completed** (47 tests) | [phase3.md](phase3.md) |
-| **Phase 4** | Core v2 | CLI (`send`, `listen`, `devices`, `encode-wav`, `decode-wav`) & Field Testing | **Next** | [phase4.md](phase4.md) |
-| **Phase 5** | Post-v2 | Local-Network Web App (Receiver UI with Listen Button & Message Storage) | Roadmap | — |
+| **Phase 4** | Core v2 | CLI (`send`, `listen`, `devices`, `encode-wav`, `decode-wav`) & Field Testing | **Completed** (50 tests) | [phase4.md](phase4.md) |
+| **Phase 5** | Post-v2 | Local-Network Web App (Receiver UI with Listen Button & Message Storage) | **Next** | — |
 | **Phase 6** | Post-v2 | Multi-Packet Chunking & Arbitrary File Transfer (> 1 KB payloads) | Roadmap | — |
 | **Phase 7** | Post-v2 | Interactive Two-Way Chat (Half-Duplex, Audio ACK/NACK & Auto-Retry) | Roadmap | — |
 | **Phase 8** | Post-v2 | Rich Terminal UI (TUI with Live Audio Level, SNR & Message History) | Roadmap | — |
@@ -57,7 +57,7 @@ This document tracks all phases of the **Acoustic Modem** project:
   - `tests/test_audio_and_storage.py`.
 - **Exit Criteria:** All unit tests pass, including chunk-by-chunk streaming with back-to-back messages, boundary-straddling chirps, and recovery after corrupted frames.
 
-### Phase 4 — CLI Application & Real-World Field Testing *(Next)*
+### Phase 4 — CLI Application & Real-World Field Testing *(Completed)*
 - **Goal:** Ship a complete, user-friendly CLI tool ready for daily offline use on Linux and Windows 10/11.
 - **Deliverables:**
   - `src/acoustic_modem/cli.py` (`acoustic-modem` console entrypoint):
