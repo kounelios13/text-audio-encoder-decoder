@@ -19,7 +19,7 @@ This document tracks all phases of the **Acoustic Modem** project:
 | **Phase 5** | Post-v2 | Local-Network Web App (Receiver UI with Listen Button & Message Storage) | **Completed** (55 tests) | [phase5.md](phase5.md) |
 | **Phase 6** | Post-v2 | Multi-Packet Chunking & Arbitrary File Transfer (> 1 KB payloads) | **Completed** (60 tests) | [phase6.md](phase6.md) |
 | **Phase 7** | Post-v2 | Interactive Two-Way Chat (Half-Duplex, Audio ACK/NACK & Auto-Retry) | **Completed** (65 tests) | [phase7.md](phase7.md) |
-| **Phase 8** | Post-v2 | Rich Terminal UI (TUI with Live Audio Level, SNR & Message History) | **Next** | — |
+| **Phase 8** | Post-v2 | Rich Terminal UI (TUI with Live Audio Level, SNR & Message History) | **Completed** (71 tests) | [phase8.md](phase8.md) |
 
 ---
 
@@ -92,7 +92,7 @@ This document tracks all phases of the **Acoustic Modem** project:
   - Node/device IDs and half-duplex turn-taking (mute local receiver while transmitting to avoid self-echo).
   - Short audio ACK/NACK frames with automatic retransmission on failed packets.
 
-### Phase 8 — Rich Terminal UI (TUI)
+### Phase 8 — Rich Terminal UI (TUI) *(Completed)*
 - **Goal:** Upgrade the CLI listener/sender into an interactive terminal dashboard (`textual` or `rich`).
 - **Key Components:**
   - Live audio input meter & noise-floor/SNR bar.

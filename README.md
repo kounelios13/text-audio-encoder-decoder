@@ -2,7 +2,7 @@
 
 An offline laptop-to-laptop text & file communication tool for **Linux** and **Windows 10/11**, engineered for noisy rooms (2–5+ m).
 
-- **v2 (`src/acoustic_modem/`)** — *Phases 1–7 complete (Protocol v3)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, unified multi-packet chunking for large text & arbitrary binary files (up to 64 KB) with `--repeat N` redundancy and SHA-256 verification, **interactive two-way half-duplex chat** with compact audio ACK/NACK & selective chunk retries, balanced Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox & file persistence, full CLI, and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
+- **v2 (`src/acoustic_modem/`)** — *Phases 1–8 complete (Protocol v3)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, unified multi-packet chunking for large text & arbitrary binary files (up to 64 KB) with `--repeat N` redundancy and SHA-256 verification, **interactive two-way half-duplex chat** with compact audio ACK/NACK & selective chunk retries, balanced Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox & file persistence, full CLI, **rich Textual TUI dashboard** (`acoustic-modem tui`), and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
@@ -23,12 +23,12 @@ An offline laptop-to-laptop text & file communication tool for **Linux** and **W
 # Linux / macOS
 python3 -m venv venv
 source venv/bin/activate
-pip install -e ".[dev,web]"
+pip install -e ".[dev,web,tui]"
 
 # Windows (PowerShell)
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-pip install -e ".[dev,web]"
+pip install -e ".[dev,web,tui]"
 ```
 
 ---
@@ -89,6 +89,14 @@ acoustic-modem chat --name Bob --profile audible-fast --passphrase "shared-secre
 - Automatically mutes the local microphone while transmitting (+ `0.4 s` reverb cooldown).
 - Sends compact header-only audio ACKs (`18 B`) on delivery and selective NACKs for missing chunks, with automatic retry and live `✓ Delivered` / `✗ Unconfirmed` status.
 
+### 7. Rich Terminal UI (TUI Dashboard)
+```bash
+acoustic-modem tui --name Alice --profile audible-robust --passphrase "shared-secret" --save-dir ./inbox
+```
+- 3-zone interactive **Textual** dashboard with live microphone dBFS meter, rolling noise-floor estimate, sync SNR, modem state badge, and chunk progress bar.
+- Collapsible left settings sidebar (`Ctrl+B`) to hot-switch **Chat / Simplex** mode, audio profile, mic/speaker devices, nickname, and passphrase without restarting.
+- Loads persisted `./inbox` history on startup, supports sending files via `/file <path>` or `Ctrl+F`, and toggles verbose link events with `Ctrl+L`.
+
 ---
 
 ## OS Audio Tips & Single-Device Testing
@@ -126,7 +134,7 @@ pytest -v
 
 ### Roadmap Docs
 - [phases.md](phases.md) — Master 8-phase roadmap (Core v2 + Post-v2 expansions).
-- [phase1.md](phase1.md) – [phase7.md](phase7.md) — Detailed blueprints for Phases 1–7.
+- [phase1.md](phase1.md) – [phase8.md](phase8.md) — Detailed blueprints for Phases 1–8.
 - [testing.md](testing.md) — Single-device, virtual loopback, WAV, and web testing commands.
 
 ---

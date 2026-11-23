@@ -471,6 +471,33 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tui(args: argparse.Namespace) -> int:
+    try:
+        from .tui import TuiConfig, run_tui
+    except ImportError as exc:
+        raise AudioIOError(
+            "TUI dependencies not installed. Run 'pip install -e \".[tui]\"'."
+        ) from exc
+
+    amplitude = _validate_amplitude(args.amplitude)
+    config = TuiConfig(
+        profile_name=args.profile,
+        mode=args.mode,
+        sender_name=args.name,
+        passphrase=args.passphrase,
+        input_device=_parse_device(args.input_device),
+        output_device=_parse_device(args.output_device),
+        save_dir=args.save_dir,
+        no_save=args.no_save,
+        amplitude=amplitude,
+        max_retries=args.max_retries,
+        ack_timeout=args.ack_timeout,
+        sync_threshold=args.threshold,
+    )
+    run_tui(config)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     profile_choices = sorted(PROFILES)
     parser = argparse.ArgumentParser(
@@ -647,6 +674,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--no-save", action="store_true", help="Disable saving chat messages")
     p_chat.add_argument("--threshold", type=float, default=0.16, help="Sync threshold (default: 0.16)")
 
+    # tui
+    p_tui = sub.add_parser(
+        "tui", help="Launch interactive rich Terminal UI (TUI) dashboard"
+    )
+    p_tui.add_argument(
+        "--mode",
+        choices=["chat", "simplex"],
+        default="chat",
+        help="Initial operating mode: two-way chat or one-way simplex (default: chat)",
+    )
+    p_tui.add_argument("--name", default=None, help="Your chat nickname (default: hostname)")
+    p_tui.add_argument(
+        "--profile",
+        choices=profile_choices,
+        default=DEFAULT_PROFILE,
+        help=f"Audio profile (default: {DEFAULT_PROFILE})",
+    )
+    p_tui.add_argument("-p", "--passphrase", default=None, help="Optional shared passphrase")
+    p_tui.add_argument("--input-device", default=None, help="Microphone device ID or name")
+    p_tui.add_argument("--output-device", default=None, help="Speaker device ID or name")
+    p_tui.add_argument("--amplitude", type=float, default=0.8, help="TX amplitude (default: 0.8)")
+    p_tui.add_argument("--max-retries", type=int, default=2, help="Max auto-retries in chat mode (default: 2)")
+    p_tui.add_argument(
+        "--ack-timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for ACK before retrying in chat mode",
+    )
+    p_tui.add_argument("--save-dir", default="./inbox", help="Inbox directory (default: ./inbox)")
+    p_tui.add_argument("--no-save", action="store_true", help="Disable loading/saving inbox messages")
+    p_tui.add_argument("--threshold", type=float, default=0.16, help="Sync threshold (default: 0.16)")
+
     return parser
 
 
@@ -669,6 +728,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_web(args)
         if args.command == "chat":
             return _cmd_chat(args)
+        if args.command == "tui":
+            return _cmd_tui(args)
     except (
         ValueError,
         FileNotFoundError,
