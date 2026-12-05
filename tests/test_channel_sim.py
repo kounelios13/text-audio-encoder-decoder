@@ -46,7 +46,10 @@ def _add_pink_noise(
 # =========================================================
 
 
-@pytest.mark.parametrize("profile_name", ["audible-robust", "audible-fast", "ultrasonic"])
+@pytest.mark.parametrize(
+    "profile_name",
+    ["audible-robust", "audible-fast", "audible-turbo", "audible-ultra", "ultrasonic"],
+)
 def test_clean_loopback_all_profiles(profile_name):
     profile = get_profile(profile_name)
     msg = "Hello over air! 🎙️ Καλημέρα"
@@ -76,7 +79,10 @@ def test_sync_position_and_gain_invariance():
     assert sync.correlation_score > 0.8
 
 
-@pytest.mark.parametrize("profile_name", ["audible-robust", "audible-fast", "ultrasonic"])
+@pytest.mark.parametrize(
+    "profile_name",
+    ["audible-robust", "audible-fast", "audible-turbo", "audible-ultra", "ultrasonic"],
+)
 def test_no_false_positive_on_pure_noise_and_silence(profile_name):
     profile = get_profile(profile_name)
     rng = np.random.default_rng(42)
@@ -227,7 +233,7 @@ def test_pyroomacoustics_4_5m_reverberant_noisy_room():
     assert decoded.text == msg
 
 
-@pytest.mark.parametrize("profile_name", ["audible-fast", "ultrasonic"])
+@pytest.mark.parametrize("profile_name", ["audible-fast", "audible-turbo", "ultrasonic"])
 def test_pyroomacoustics_1m_quiet_room(profile_name):
     profile = get_profile(profile_name)
     msg = f"1-meter room test for {profile_name} profile."
@@ -246,3 +252,85 @@ def test_pyroomacoustics_1m_quiet_room(profile_name):
     )
     decoded, _ = decode_audio_buffer(rx, profile)
     assert decoded.text == msg
+
+
+# =========================================================
+# 3. High-speed Multi-tone MFSK profiles (turbo & ultra)
+# =========================================================
+
+
+@pytest.mark.parametrize(
+    "profile_name,snr_db",
+    [
+        ("audible-turbo", 12.0),
+        ("audible-turbo", 8.0),
+        ("audible-ultra", 16.0),
+        ("audible-ultra", 12.0),
+    ],
+)
+def test_mfsk_awgn_snr_resilience(profile_name, snr_db):
+    profile = get_profile(profile_name)
+    rng = np.random.default_rng(500 + int(snr_db))
+    msg = f"MFSK AWGN test ({profile_name} @ {snr_db} dB SNR) — fast acoustic link!"
+    frame = encode_frame(msg, profile, passphrase="mfsk-secret")
+    audio = modulate_frame(frame, profile)
+    noisy = _add_awgn(audio, snr_db=snr_db, rng=rng)
+
+    decoded, _ = decode_audio_buffer(noisy, profile, passphrase="mfsk-secret")
+    assert decoded.text == msg
+    assert decoded.encrypted is True
+
+
+@pytest.mark.parametrize("profile_name", ["audible-turbo", "audible-ultra"])
+def test_mfsk_clock_drift_and_streaming(profile_name):
+    from acoustic_modem import PAYLOAD_FILE, StreamingReceiver, encode_transfer, modulate_transfer
+
+    profile = get_profile(profile_name)
+    rng = np.random.default_rng(777)
+    # 2 KB incompressible random binary payload (multiple chunks on turbo & ultra)
+    raw = rng.bytes(2048)
+    chunks = encode_transfer(raw, profile, payload_type=PAYLOAD_FILE, filename="blob.bin")
+    audio = modulate_transfer(chunks, profile)
+
+    # Simulate +80 ppm clock drift
+    drifted_len = int(round(len(audio) * (1.0 + 80e-6)))
+    drifted = resample(audio, drifted_len).astype(np.float32)
+
+    rx = StreamingReceiver(profile=profile)
+    events = []
+    step = 4096
+    for i in range(0, len(drifted), step):
+        events.extend(rx.feed(drifted[i : i + step]))
+    events.extend(rx.flush())
+
+    msg_events = [e for e in events if e.kind == "message" and e.message is not None]
+    assert len(msg_events) == 1
+    assert msg_events[0].message.data == raw
+    assert msg_events[0].message.filename == "blob.bin"
+
+
+def test_mfsk_10kb_transfer_speedup():
+    from acoustic_modem import PAYLOAD_FILE, encode_transfer, modulate_transfer
+
+    rng = np.random.default_rng(999)
+    raw_10kb = rng.bytes(10_000)
+
+    turbo = get_profile("audible-turbo")
+    ultra = get_profile("audible-ultra")
+
+    turbo_chunks = encode_transfer(raw_10kb, turbo, payload_type=PAYLOAD_FILE, filename="a.bin")
+    ultra_chunks = encode_transfer(raw_10kb, ultra, payload_type=PAYLOAD_FILE, filename="a.bin")
+
+    turbo_wave = modulate_transfer(turbo_chunks, turbo)
+    ultra_wave = modulate_transfer(ultra_chunks, ultra)
+
+    turbo_dur = len(turbo_wave) / turbo.sample_rate
+    ultra_dur = len(ultra_wave) / ultra.sample_rate
+
+    # Compare against legacy audible-robust (~4600s for 10 KB)
+    assert turbo_dur < 210.0, f"audible-turbo 10 KB took {turbo_dur:.1f}s (expected < 210s)"
+    assert ultra_dur < 55.0, f"audible-ultra 10 KB took {ultra_dur:.1f}s (expected < 55s)"
+
+    # Verify full decode of 10 KB on audible-ultra
+    decoded, _ = decode_audio_buffer(ultra_wave, ultra)
+    assert decoded.data == raw_10kb

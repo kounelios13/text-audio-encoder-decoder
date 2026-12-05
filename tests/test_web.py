@@ -25,7 +25,13 @@ def test_index_and_profiles(tmp_path):
     assert res_p.status_code == 200
     data = res_p.json()
     names = {p["name"] for p in data["profiles"]}
-    assert names == {"audible-robust", "audible-fast", "ultrasonic"}
+    assert names == {
+        "audible-robust",
+        "audible-fast",
+        "audible-turbo",
+        "audible-ultra",
+        "ultrasonic",
+    }
     assert data["default"] == "audible-robust"
 
 

@@ -202,9 +202,8 @@ class StreamingReceiver:
         self._chirp_samples = int(round(profile.chirp_duration_s * fs))
         self._chirp_guard_samples = int(round(profile.chirp_guard_s * fs))
         self._slot_samples = int(round(profile.total_symbol_duration_s * fs))
-        self._syms_per_byte = 8 // profile.bits_per_symbol
         self._header_samples = (
-            HEADER_ENCODED_LEN * self._syms_per_byte * self._slot_samples
+            profile.symbols_for_bytes(HEADER_ENCODED_LEN) * self._slot_samples
         )
         self._margin_samples = int(round(0.02 * fs))
         self._detect_hop = int(round(0.20 * fs))
@@ -342,8 +341,7 @@ class StreamingReceiver:
                 assert self._current_sync is not None
                 assert self._current_header is not None
                 body_samples = (
-                    self._current_header.body_len
-                    * self._syms_per_byte
+                    self.profile.symbols_for_bytes(self._current_header.body_len)
                     * self._slot_samples
                 )
                 needed = self._body_start + body_samples + self._margin_samples

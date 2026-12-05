@@ -75,7 +75,7 @@ class TuiConfig:
     def resolved_ack_timeout(self) -> float:
         if self.ack_timeout is not None:
             return self.ack_timeout
-        return 14.0 if self.profile_name == "audible-fast" else 24.0
+        return get_profile(self.profile_name).ack_timeout_s
 
 
 class AudioStreamHandle(Protocol):
@@ -558,7 +558,15 @@ class AcousticModemApp(App[None]):
                 )
 
                 yield Label("Audio Profile", classes="field-label")
-                profile_opts = [(name, name) for name in sorted(PROFILES)]
+                profile_opts = [
+                    (
+                        f"{name} (~{PROFILES[name].estimated_throughput_bps:.0f} B/s)"
+                        if PROFILES[name].estimated_throughput_bps >= 10
+                        else f"{name} (~{PROFILES[name].estimated_throughput_bps:.1f} B/s)",
+                        name,
+                    )
+                    for name in sorted(PROFILES)
+                ]
                 yield Select(
                     profile_opts,
                     value=self.config.profile_name,

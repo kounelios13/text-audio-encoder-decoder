@@ -88,6 +88,9 @@ def create_app(save_dir: str | Path = "./inbox") -> FastAPI:
                     "sample_rate": p.sample_rate,
                     "symbol_duration_ms": int(round(p.symbol_duration_s * 1000)),
                     "guard_duration_ms": int(round(p.guard_duration_s * 1000)),
+                    "throughput_bps": round(p.estimated_throughput_bps, 1),
+                    "ack_timeout_s": p.ack_timeout_s,
+                    "description": p.description,
                 }
                 for p in PROFILES.values()
             ],

@@ -113,11 +113,13 @@ See [testing.md](testing.md) for single-device speaker→mic tests, Linux PipeWi
 
 All profiles run at `48,000 Hz` mono float32 and use **2x dual-tone frequency diversity** (each symbol transmits two widely-spaced orthogonal tones to defeat room multipath comb-filtering notches).
 
-| Profile | Modulation | Symbol Tone Pairs (Hz) | Symbol + Guard | RS Parity (`nsym`) | Interleave Depth | Best Use Case |
-| --- | --- | --- | --- | --- | --- | --- |
-| `audible-robust` *(default)* | Dual-tone 4-FSK | `(1150, 2250)`, `(1400, 2500)`, `(1650, 2750)`, `(1900, 3000)` | `60 ms + 20 ms` | `64` (32 B/block) | `8` | Noisy rooms, 2–5+ m |
-| `audible-fast` | Dual-tone 4-FSK | `(1500, 3000)`, `(1850, 3350)`, `(2200, 3700)`, `(2550, 4050)` | `30 ms + 10 ms` | `32` (16 B/block) | `4` | Quiet / close range |
-| `ultrasonic` | Dual-tone 2-FSK | `(17400, 18400)`, `(17900, 18900)` | `60 ms + 20 ms` | `64` (32 B/block) | `8` | Near-inaudible, short range |
+| Profile | Modulation | Band / Tones | Symbol + Guard | RS Parity (`nsym`) | Chunk Size | Effective Rate (10 KB) | Best Use Case |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `audible-robust` *(default)* | Dual-tone 4-FSK | `1.15–3.0 kHz` (4 pairs) | `60 ms + 20 ms` | `64` (32 B/block) | `191 B` | `~2.2 B/s` (~76 min) | Noisy rooms, 2–5+ m |
+| `audible-fast` | Dual-tone 4-FSK | `1.5–4.05 kHz` (4 pairs) | `30 ms + 10 ms` | `32` (16 B/block) | `191 B` | `~4.9 B/s` (~34 min) | Quiet / close range (legacy 4-FSK) |
+| `audible-turbo` | 6-band 16-FSK (`mfsk`) | `1.2–6.9 kHz` (96 tones, 3 B/sym) | `26 ms + 14 ms` | `64` (32 B/block) | `382 B` | `~51 B/s` (~3m 15s) | Fast transfers, normal rooms 1–2 m |
+| `audible-ultra` | 12-band 16-FSK (`mfsk`) | `1.0–12.9 kHz` (192 tones, 6 B/sym) | `20 ms + 4 ms` | `24` (12 B/block) | `924 B` | `~206 B/s` (~49 s) | Maximum speed, close/quiet or WAV |
+| `ultrasonic` | Dual-tone 2-FSK | `17.4–18.9 kHz` (2 pairs) | `60 ms + 20 ms` | `64` (32 B/block) | `191 B` | `~1.1 B/s` (~2.5 hr) | Near-inaudible, short range |
 
 ### Protocol & DSP Stack
 - **Framing & FEC (`framing.py`):** Protocol v3 unified chunked transfers up to **64 KB** (text, binary files, and chat), privacy-preserving inner envelope (payload type + sanitized filename/sender + SHA-256 compressed & encrypted once per transfer), `18 B` RS-protected header (recovers up to 4 corrupted bytes), compact ACK/NACK control frames, balanced Reed-Solomon FEC per chunk, matrix byte interleaving, and `TransferAssembler` deduplication.
@@ -132,7 +134,8 @@ All profiles run at `48,000 Hz` mono float32 and use **2x dual-tone frequency di
 pytest -v
 ```
 
-### Roadmap Docs
+### Roadmap & Architecture Docs
+- [docs/adr/README.md](docs/adr/README.md) — Architecture Decision Records (ADRs 0001–0009).
 - [phases.md](phases.md) — Master 8-phase roadmap (Core v2 + Post-v2 expansions).
 - [phase1.md](phase1.md) – [phase8.md](phase8.md) — Detailed blueprints for Phases 1–8.
 - [testing.md](testing.md) — Single-device, virtual loopback, WAV, and web testing commands.

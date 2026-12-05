@@ -316,8 +316,9 @@ def encode_transfer(
         else int.from_bytes(os.urandom(2), "big")
     )
 
-    # Size each chunk to fit inside a single 255-byte RS codeword (<= 191 B)
-    chunk_size = min(191, 255 - profile.rs_body_nsym)
+    # Size each chunk according to the profile (1 RS codeword for legacy FSK,
+    # multi-codeword chunks for high-speed MFSK profiles to amortize chirp overhead)
+    chunk_size = profile.effective_chunk_size
     slices = [stream[i : i + chunk_size] for i in range(0, len(stream), chunk_size)]
     total_chunks = len(slices)
     if total_chunks > 0xFFFF:

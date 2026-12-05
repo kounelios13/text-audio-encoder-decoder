@@ -193,6 +193,50 @@ def symbols_to_bytes(symbols: np.ndarray, bits_per_symbol: int) -> bytes:
     return acc.tobytes()
 
 
+def _bytes_to_mfsk_indices(data: bytes, profile: AudioProfile) -> np.ndarray:
+    """Pack bytes into a 2D array `(n_symbols, num_subbands)` of tone indices."""
+    num_subbands = len(profile.frequencies)
+    bits_per_band = profile.bits_per_subband
+    bytes_per_sym = profile.bits_per_symbol // 8
+    n_syms = profile.symbols_for_bytes(len(data))
+    if n_syms == 0:
+        return np.empty((0, num_subbands), dtype=np.uint8)
+
+    padded_len = n_syms * bytes_per_sym
+    if len(data) < padded_len:
+        raw = np.frombuffer(data + b"\x00" * (padded_len - len(data)), dtype=np.uint8)
+    else:
+        raw = np.frombuffer(data, dtype=np.uint8)
+
+    if bits_per_band == 4:
+        # Fast vectorized nibble unpacking: 2 sub-bands per byte
+        nibbles = np.empty(len(raw) * 2, dtype=np.uint8)
+        nibbles[0::2] = (raw >> 4) & 0x0F
+        nibbles[1::2] = raw & 0x0F
+        return nibbles.reshape(n_syms, num_subbands)
+
+    # Generic fallback for other power-of-2 sub-band sizes
+    bits = np.unpackbits(raw).reshape(n_syms, num_subbands, bits_per_band)
+    weights = (1 << np.arange(bits_per_band - 1, -1, -1, dtype=np.uint16))
+    return np.sum(bits.astype(np.uint16) * weights, axis=2).astype(np.uint8)
+
+
+def _mfsk_indices_to_bytes(
+    indices: np.ndarray, byte_count: int, profile: AudioProfile
+) -> bytes:
+    """Unpack `(n_symbols, num_subbands)` tone indices back to `byte_count` bytes."""
+    bits_per_band = profile.bits_per_subband
+    if bits_per_band == 4:
+        flat = np.asarray(indices, dtype=np.uint8).ravel()
+        packed = (flat[0::2] << 4) | (flat[1::2] & 0x0F)
+        return packed[:byte_count].tobytes()
+
+    flat = np.asarray(indices, dtype=np.uint8).ravel()
+    bit_cols = [((flat >> shift) & 1) for shift in range(bits_per_band - 1, -1, -1)]
+    bits = np.stack(bit_cols, axis=1).ravel()
+    return np.packbits(bits)[:byte_count].tobytes()
+
+
 def modulate_frame(
     frame_bytes: bytes,
     profile: AudioProfile,
@@ -200,25 +244,17 @@ def modulate_frame(
 ) -> np.ndarray:
     """Modulate frame bytes into a float32 audio waveform with sync chirp."""
     fs = profile.sample_rate
-    lead_samples = int(round(LEAD_SILENCE_S * fs))
-    trail_samples = int(round(TRAIL_SILENCE_S * fs))
+    lead_samples = int(round(profile.lead_silence_s * fs))
+    trail_samples = int(round(profile.trail_silence_s * fs))
     chirp_guard_samples = int(round(profile.chirp_guard_s * fs))
 
     sym_samples = int(round(profile.symbol_duration_s * fs))
     guard_samples = int(round(profile.guard_duration_s * fs))
     fade_samples = int(round(profile.fade_duration_s * fs))
+    slot_samples = sym_samples + guard_samples
 
-    # Precompute one multi-tone waveform per symbol index
     t = np.arange(sym_samples, dtype=np.float64) / fs
     env = _fade_envelope(sym_samples, fade_samples)
-    tone_table = []
-    for tone_group in profile.frequencies:
-        tone = np.zeros(sym_samples + guard_samples, dtype=np.float32)
-        composite = sum(np.sin(2.0 * np.pi * f * t) for f in tone_group) / len(tone_group)
-        tone[:sym_samples] = (amplitude * env * composite).astype(np.float32)
-        tone_table.append(tone)
-
-    symbols = bytes_to_symbols(frame_bytes, profile.bits_per_symbol)
     chirp_wave = (amplitude * generate_chirp(profile)).astype(np.float32)
 
     parts = [
@@ -226,11 +262,48 @@ def modulate_frame(
         chirp_wave,
         np.zeros(chirp_guard_samples, dtype=np.float32),
     ]
-    if len(symbols) > 0:
-        sym_waves = np.concatenate([tone_table[int(s)] for s in symbols])
-        parts.append(sym_waves)
-    parts.append(np.zeros(trail_samples, dtype=np.float32))
 
+    if profile.modulation == "mfsk":
+        sym_indices = _bytes_to_mfsk_indices(frame_bytes, profile)
+        n_syms, num_subbands = sym_indices.shape
+        if n_syms > 0:
+            # Precompute unit-amplitude windowed tones per (subband, tone_idx)
+            # with deterministic Schroeder phases to minimize crest factor (PAPR)
+            tones_per_band = len(profile.frequencies[0])
+            tone_bank = np.empty(
+                (num_subbands, tones_per_band, sym_samples), dtype=np.float64
+            )
+            for b_idx, band_freqs in enumerate(profile.frequencies):
+                phase = math.pi * b_idx * (b_idx + 1) / max(1, num_subbands)
+                for t_idx, freq in enumerate(band_freqs):
+                    tone_bank[b_idx, t_idx] = env * np.sin(
+                        2.0 * np.pi * freq * t + phase
+                    )
+
+            # Vectorized synthesis across all symbols
+            out = np.zeros((n_syms, slot_samples), dtype=np.float32)
+            band_ids = np.arange(num_subbands)
+            for s_idx in range(n_syms):
+                composite = np.sum(tone_bank[band_ids, sym_indices[s_idx]], axis=0)
+                peak = float(np.max(np.abs(composite)))
+                scale = (amplitude / peak) if peak > 1e-9 else 0.0
+                out[s_idx, :sym_samples] = (composite * scale).astype(np.float32)
+            parts.append(out.ravel())
+    else:
+        # Precompute one multi-tone waveform per symbol index (2-FSK / 4-FSK)
+        tone_table = []
+        for tone_group in profile.frequencies:
+            tone = np.zeros(slot_samples, dtype=np.float32)
+            composite = sum(np.sin(2.0 * np.pi * f * t) for f in tone_group) / len(tone_group)
+            tone[:sym_samples] = (amplitude * env * composite).astype(np.float32)
+            tone_table.append(tone)
+
+        symbols = bytes_to_symbols(frame_bytes, profile.bits_per_symbol)
+        if len(symbols) > 0:
+            sym_waves = np.concatenate([tone_table[int(s)] for s in symbols])
+            parts.append(sym_waves)
+
+    parts.append(np.zeros(trail_samples, dtype=np.float32))
     return np.concatenate(parts)
 
 
@@ -246,7 +319,9 @@ def modulate_transfer(
     if repeat < 1:
         raise ValueError("repeat must be >= 1")
 
-    gap = np.zeros(int(round(INTER_CHUNK_SILENCE_S * profile.sample_rate)), dtype=np.float32)
+    gap = np.zeros(
+        int(round(profile.inter_chunk_silence_s * profile.sample_rate)), dtype=np.float32
+    )
     chunk_waves = [modulate_frame(c, profile, amplitude=amplitude) for c in chunks]
 
     parts: list[np.ndarray] = []
@@ -258,6 +333,103 @@ def modulate_transfer(
     return np.concatenate(parts)
 
 
+def _demodulate_mfsk_bytes_with_pos(
+    x: np.ndarray,
+    start_sample: int,
+    byte_count: int,
+    profile: AudioProfile,
+) -> tuple[bytes, int]:
+    """Demodulate `byte_count` bytes for parallel multi-tone MFSK profiles."""
+    fs = profile.sample_rate
+    sym_samples = int(round(profile.symbol_duration_s * fs))
+    guard_samples = int(round(profile.guard_duration_s * fs))
+    slot_samples = sym_samples + guard_samples
+
+    total_symbols = profile.symbols_for_bytes(byte_count)
+    if total_symbols == 0:
+        return b"", start_sample
+
+    # Use exact orthogonal DFT window length when freq_spacing_hz is specified
+    if profile.freq_spacing_hz and profile.freq_spacing_hz > 0:
+        exact_win = int(round(fs / profile.freq_spacing_hz))
+        if 0 < exact_win <= sym_samples:
+            win_len = exact_win
+            slack = sym_samples - win_len
+            # Skip more of the leading edge (reverb tail) than trailing edge
+            trim_start = int(round(0.68 * slack))
+            window = np.ones(win_len, dtype=np.float64)
+        else:
+            trim_start = int(round(0.15 * sym_samples))
+            trim_end = int(round(0.05 * sym_samples))
+            win_len = max(1, sym_samples - trim_start - trim_end)
+            window = np.hanning(win_len)
+    else:
+        trim_start = int(round(0.15 * sym_samples))
+        trim_end = int(round(0.05 * sym_samples))
+        win_len = max(1, sym_samples - trim_start - trim_end)
+        window = np.hanning(win_len)
+
+    t = np.arange(win_len, dtype=np.float64) / fs
+    num_subbands = len(profile.frequencies)
+    tones_per_band = len(profile.frequencies[0])
+
+    flat_freqs = [f for band in profile.frequencies for f in band]
+    ref_matrix = np.exp(-1j * 2.0 * np.pi * np.outer(flat_freqs, t)) * window[None, :]
+
+    def _band_energies(segment: np.ndarray) -> np.ndarray:
+        tone_e = np.abs(ref_matrix @ segment) ** 2
+        return tone_e.reshape(num_subbands, tones_per_band)
+
+    # Candidate timing offsets for clock-drift tracking (±2 ms, ±1 ms, 0)
+    step_1ms = max(1, int(round(0.001 * fs)))
+    candidate_offsets = (-2 * step_1ms, -step_1ms, 0, step_1ms, 2 * step_1ms)
+    track_interval = 16
+    track_lookahead = 8
+
+    decoded_indices = np.empty((total_symbols, num_subbands), dtype=np.uint8)
+    pos = start_sample
+
+    for i in range(total_symbols):
+        if i > 0 and i % track_interval == 0:
+            lookahead = min(track_lookahead, total_symbols - i)
+            best_offset = 0
+            best_score = -1.0
+            for offset in candidate_offsets:
+                score = 0.0
+                valid = True
+                for k in range(lookahead):
+                    s_idx = pos + offset + k * slot_samples + trim_start
+                    e_idx = s_idx + win_len
+                    if s_idx < 0 or e_idx > len(x):
+                        valid = False
+                        break
+                    be = _band_energies(x[s_idx:e_idx])
+                    sums = np.sum(be, axis=1)
+                    maxs = np.max(be, axis=1)
+                    mask = sums > 1e-12
+                    if np.any(mask):
+                        score += float(np.sum(maxs[mask] / sums[mask]))
+                if valid and score > best_score:
+                    best_score = score
+                    best_offset = offset
+            nudge = max(-step_1ms, min(step_1ms, best_offset))
+            pos += nudge
+
+        s_idx = pos + trim_start
+        e_idx = s_idx + win_len
+        if s_idx < 0 or e_idx > len(x):
+            raise DSPError(
+                f"Audio buffer too short while demodulating symbol {i}/{total_symbols} "
+                f"(need sample {e_idx}, have {len(x)})"
+            )
+
+        be = _band_energies(x[s_idx:e_idx])
+        decoded_indices[i] = np.argmax(be, axis=1).astype(np.uint8)
+        pos += slot_samples
+
+    return _mfsk_indices_to_bytes(decoded_indices, byte_count, profile), pos
+
+
 def _demodulate_bytes_with_pos(
     filtered_samples: np.ndarray,
     start_sample: int,
@@ -266,6 +438,9 @@ def _demodulate_bytes_with_pos(
 ) -> tuple[bytes, int]:
     """Demodulate `byte_count` bytes with diversity combining and clock-drift tracking."""
     x = np.asarray(filtered_samples, dtype=np.float64)
+    if profile.modulation == "mfsk":
+        return _demodulate_mfsk_bytes_with_pos(x, start_sample, byte_count, profile)
+
     fs = profile.sample_rate
     sym_samples = int(round(profile.symbol_duration_s * fs))
     guard_samples = int(round(profile.guard_duration_s * fs))
@@ -380,7 +555,6 @@ def decode_audio_buffer(
     fs = profile.sample_rate
     chirp_samples = int(round(profile.chirp_duration_s * fs))
     slot_samples = int(round(profile.total_symbol_duration_s * fs))
-    syms_per_byte = 8 // profile.bits_per_symbol
 
     offset = 0
     first_sync: SyncResult | None = None
@@ -411,7 +585,7 @@ def decode_audio_buffer(
             offset = abs_sync.chirp_start_sample + chirp_samples
             continue
 
-        body_end = body_start + header.body_len * syms_per_byte * slot_samples
+        body_end = body_start + profile.symbols_for_bytes(header.body_len) * slot_samples
         try:
             body_bytes, tracked_end = _demodulate_bytes_with_pos(
                 filtered, body_start, header.body_len, profile

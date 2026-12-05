@@ -133,16 +133,23 @@
   }
 
   // --- Load profiles & inbox ---
+  const profileMeta = new Map();
+
   async function loadProfiles() {
     const res = await fetch("/api/profiles");
     const data = await res.json();
     maxTransferBytes = data.max_transfer_bytes || 65536;
+    profileMeta.clear();
     for (const sel of [listenProfile, sendProfile, chatProfile]) {
       sel.innerHTML = "";
       for (const p of data.profiles) {
+        profileMeta.set(p.name, p);
         const opt = document.createElement("option");
         opt.value = p.name;
-        opt.textContent = `${p.name} (${p.modulation}, ${p.symbol_duration_ms}ms)`;
+        const speedLabel = p.throughput_bps
+          ? `~${p.throughput_bps >= 10 ? Math.round(p.throughput_bps) : p.throughput_bps} B/s`
+          : `${p.symbol_duration_ms}ms`;
+        opt.textContent = `${p.name} (${p.modulation}, ${speedLabel})`;
         if (p.name === data.default) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -409,15 +416,32 @@
   });
 
   // --- Send tab ---
+  function formatEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return "";
+    if (seconds < 60) return `~${Math.max(1, Math.round(seconds))}s`;
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.round(seconds % 60);
+    return `~${mins}m ${secs}s`;
+  }
+
   function updateByteCounter() {
     const bytes = selectedFile
       ? selectedFile.size
       : new TextEncoder().encode(sendText.value).length;
-    byteCounter.textContent = `${bytes} / ${maxTransferBytes} B`;
+    const meta = profileMeta.get(sendProfile.value);
+    const repeat = parseInt(sendRepeat.value, 10) || 1;
+    let etaSuffix = "";
+    if (bytes > 0 && meta && meta.throughput_bps > 0) {
+      const estSec = ((bytes + 44) / meta.throughput_bps) * repeat;
+      etaSuffix = ` · ETA ${formatEta(estSec)}`;
+    }
+    byteCounter.textContent = `${bytes} / ${maxTransferBytes} B${etaSuffix}`;
     byteCounter.className = bytes > maxTransferBytes ? "pill pill-err" : "pill pill-idle";
   }
 
   sendText.addEventListener("input", updateByteCounter);
+  sendProfile.addEventListener("change", updateByteCounter);
+  sendRepeat.addEventListener("change", updateByteCounter);
 
   btnClearFile.addEventListener("click", () => {
     selectedFile = null;
@@ -672,7 +696,8 @@
         if (msg.reason === "message" || msg.reason === "timeout_retry") {
           const badge = chatBadges.get(msg.transfer_id);
           if (badge) badge.textContent = " · Waiting ACK...";
-          const timeoutMs = chatProfile.value === "audible-fast" ? 14000 : 24000;
+          const meta = profileMeta.get(chatProfile.value);
+          const timeoutMs = meta && meta.ack_timeout_s ? meta.ack_timeout_s * 1000 : 24000;
           const t = setTimeout(() => {
             if (chatWs && chatWs.readyState === WebSocket.OPEN) {
               chatWs.send(JSON.stringify({ type: "retry", transfer_id: msg.transfer_id }));

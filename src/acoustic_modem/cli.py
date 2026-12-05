@@ -326,7 +326,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     store = None if args.no_save else MessageStore(args.save_dir)
     in_dev = _parse_device(args.input_device)
     out_dev = _parse_device(args.output_device)
-    ack_timeout = args.ack_timeout or (14.0 if profile.name == "audible-fast" else 24.0)
+    ack_timeout = args.ack_timeout or profile.ack_timeout_s
 
     session = ChatSession(
         profile=profile,
