@@ -2,7 +2,7 @@
 
 This document tracks all phases of the **Acoustic Modem** project:
 - **Core v2 (Phases 1–4):** Production-ready Python simplex (one-way) laptop-to-laptop offline communicator for Linux and Windows 10/11, engineered for noisy 2–5+ m rooms.
-- **Post-v2 Expansions (Phases 5–8):** Local-network web app, file transfer, two-way chat, and rich TUI.
+- **Post-v2 Expansions (Phases 5–9):** Local-network web app, file transfer, two-way chat, rich TUI, and high-throughput OFDM large-file profiles (5–10+ MB).
 
 > **Legacy Reference:** `main.py` (v1 standalone stdlib WAV encoder/decoder) is kept untouched as a reference.
 
@@ -20,6 +20,7 @@ This document tracks all phases of the **Acoustic Modem** project:
 | **Phase 6** | Post-v2 | Multi-Packet Chunking & Arbitrary File Transfer (> 1 KB payloads) | **Completed** (60 tests) | [phase6.md](phase6.md) |
 | **Phase 7** | Post-v2 | Interactive Two-Way Chat (Half-Duplex, Audio ACK/NACK & Auto-Retry) | **Completed** (65 tests) | [phase7.md](phase7.md) |
 | **Phase 8** | Post-v2 | Rich Terminal UI (TUI with Live Audio Level, SNR & Message History) | **Completed** (71 tests) | [phase8.md](phase8.md) |
+| **Phase 9** | Post-v2 | High-Throughput OFDM Profiles & Protocol v4 (5–10+ MB Resumable File Transfers) | **Planned** | [phase9.md](phase9.md) |
 
 ---
 
@@ -70,7 +71,7 @@ This document tracks all phases of the **Acoustic Modem** project:
 
 ---
 
-## Post-v2 Expansions (Phases 5–8)
+## Post-v2 Expansions (Phases 5–9)
 
 ### Phase 5 — Local-Network Web App (Receiver & Sender UI) *(Completed)*
 - **Goal:** Allow a receiver device (laptop or phone on a local network) to open a simple web page, press a **"Listen"** button, decode incoming acoustic messages via the browser microphone, and store received messages.
@@ -98,3 +99,11 @@ This document tracks all phases of the **Acoustic Modem** project:
   - Live audio input meter & noise-floor/SNR bar.
   - Interactive profile & audio device selector.
   - Scrollable message history pane with encryption/FEC badges and inline compose box.
+
+### Phase 9 — High-Throughput OFDM Profiles & Protocol v4 (5–10+ MB File Transfers) *(Planned)*
+- **Goal:** Enable reliable **5–10+ MB** file transfers (up to 32 MB default cap) across both over-the-air and direct cable/loopback/WAV links while keeping all existing FSK / Protocol v3 profiles 100% backward-compatible.
+- **Key Components:**
+  - Three new 48 kHz OFDM profiles in `src/acoustic_modem/profiles.py` & `ofdm.py`: `ofdm-air-robust` (QPSK, ~8.2 kbps net), `ofdm-air-fast` (16-QAM, ~29.8 kbps net), and `ofdm-cable` (64-QAM, ~85.8 kbps net; ~8 min for 5 MB / ~16 min for 10 MB incompressible).
+  - Protocol v4 framing (`32 B` RS+CRC16 QPSK-protected header, 32-bit transfer/chunk IDs, upfront periodic Manifest, 2–8 KB chunks, smart per-chunk compression, per-chunk AES-256-GCM AEAD, vectorized GF(256) RS syndrome fast path).
+  - Constant-memory streaming WAV/audio TX & RX, stdlib `sqlite3` resumable disk checkpoints (`CheckpointStore`), and optional two-way superframe windowed ARQ (`FileTransferSession`).
+  - Full-stack integration across CLI (`--arq`, `transfers` subcommand, streaming progress), Web App (streaming WAV upload/download & resumable transfer list), and TUI, verified with `pyroomacoustics` and 5 MB+ end-to-end tests. See [phase9.md](phase9.md).
