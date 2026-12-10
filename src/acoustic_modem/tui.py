@@ -27,17 +27,27 @@ from .audio_io import (
     ReceiverEvent,
     StreamingReceiver,
     _import_sounddevice,
+    iter_modulate_v4,
     list_audio_devices,
     play_audio,
+    play_audio_stream,
 )
 from .chat import ChatEvent, ChatSession
+from .checkpoints import CheckpointStore
 from .dsp import SyncResult, modulate_transfer
+from .file_arq import ArqEvent, FileTransferResponder
 from .framing import (
+    PAYLOAD_TEXT,
     ChunkProgress,
     DecodedMessage,
     FramingError,
     encode_file_transfer,
     encode_text_transfer,
+)
+from .framing_v4 import (
+    encode_v4_bytes_transfer,
+    iter_encode_v4_file,
+    prepare_v4_file_transfer,
 )
 from .profiles import DEFAULT_PROFILE, PROFILES, AudioProfile, get_profile
 from .storage import MessageStore, StoredMessage
@@ -202,6 +212,23 @@ def _format_utc_hhmmss(iso_ts: str | None = None) -> str:
     return datetime.now(timezone.utc).strftime("%H:%M:%S")
 
 
+def _format_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "--:--"
+    total = int(round(seconds))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
+
+
 class SendFileModal(ModalScreen[str | None]):
     """Modal dialog for selecting/entering a file path to transmit."""
 
@@ -210,7 +237,7 @@ class SendFileModal(ModalScreen[str | None]):
         align: center middle;
     }
     #file-modal-box {
-        width: 70;
+        width: 72;
         height: auto;
         border: thick $accent;
         background: $surface;
@@ -220,7 +247,7 @@ class SendFileModal(ModalScreen[str | None]):
         text-style: bold;
         margin-bottom: 1;
     }
-    #file-modal-hint {
+    #file-modal-hint, #file-modal-estimate {
         color: $text-muted;
         margin-bottom: 1;
     }
@@ -236,20 +263,52 @@ class SendFileModal(ModalScreen[str | None]):
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
+    def __init__(self, profile: AudioProfile | None = None) -> None:
+        super().__init__()
+        self._profile = profile
+
     def compose(self) -> ComposeResult:
+        cap_bytes = (
+            self._profile.max_transfer_bytes if self._profile is not None else 65_536
+        )
+        cap_str = _format_size(cap_bytes)
         with Vertical(id="file-modal-box"):
-            yield Static("Send File Over Audio (<= 64 KB)", id="file-modal-title")
+            yield Static(f"Send File Over Audio (<= {cap_str})", id="file-modal-title")
             yield Static(
                 "Enter a path to a text or binary file to encode and transmit:",
                 id="file-modal-hint",
             )
             yield Input(placeholder="/path/to/file.bin", id="file-path-input")
+            yield Static("", id="file-modal-estimate")
             with Horizontal(id="file-modal-buttons"):
                 yield Button("Cancel", id="file-cancel")
                 yield Button("Send File", variant="primary", id="file-confirm")
 
     def on_mount(self) -> None:
         self.query_one("#file-path-input", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "file-path-input":
+            return
+        est_lbl = self.query_one("#file-modal-estimate", Static)
+        raw = event.value.strip()
+        if not raw:
+            est_lbl.update("")
+            return
+        p = Path(raw).expanduser()
+        if p.is_file():
+            sz = p.stat().st_size
+            if self._profile is not None:
+                est_s = self._profile.estimate_transfer_duration_s(sz)
+                warn = " (>30 min!)" if est_s > 1800 else ""
+                over = " [EXCEEDS CAP]" if sz > self._profile.max_transfer_bytes else ""
+                est_lbl.update(
+                    f"Size: {_format_size(sz)} | Est. duration: ~{_format_eta(est_s)}{warn}{over}"
+                )
+            else:
+                est_lbl.update(f"Size: {_format_size(sz)}")
+        else:
+            est_lbl.update("")
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -487,6 +546,7 @@ class AcousticModemApp(App[None]):
         Binding("ctrl+b", "toggle_sidebar", "Sidebar"),
         Binding("ctrl+l", "toggle_verbose", "Link Log"),
         Binding("ctrl+f", "open_file_modal", "Send File"),
+        Binding("ctrl+x", "cancel_tx", "Cancel TX"),
         Binding("ctrl+r", "toggle_listening", "Listen"),
         Binding("ctrl+q", "quit", "Quit"),
     ]
@@ -511,10 +571,12 @@ class AcousticModemApp(App[None]):
         self._devices: list[AudioDevice] = []
         self._suppress_select_events: bool = True
 
-        # Active modem session (either ChatSession or StreamingReceiver)
+        # Active modem session (ChatSession, FileTransferResponder, or StreamingReceiver)
         self._session_lock = threading.Lock()
         self._chat_session: ChatSession | None = None
         self._simplex_receiver: StreamingReceiver | None = None
+        self._arq_responder: FileTransferResponder | None = None
+        self._checkpoint_store: CheckpointStore | None = None
 
         # Audio capture & TX threading state
         self._listening: bool = False
@@ -523,6 +585,7 @@ class AcousticModemApp(App[None]):
         self._input_stream: AudioStreamHandle | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue()
         self._tx_mute = threading.Event()
+        self._tx_cancel_event = threading.Event()
         self._tx_lock = threading.Lock()
         self._ack_events: dict[int, threading.Event] = {}
         self._outgoing_cards: dict[int, tuple[MessageCard, str, str, int, bool]] = {}
@@ -558,15 +621,17 @@ class AcousticModemApp(App[None]):
                 )
 
                 yield Label("Audio Profile", classes="field-label")
-                profile_opts = [
-                    (
-                        f"{name} (~{PROFILES[name].estimated_throughput_bps:.0f} B/s)"
-                        if PROFILES[name].estimated_throughput_bps >= 10
-                        else f"{name} (~{PROFILES[name].estimated_throughput_bps:.1f} B/s)",
-                        name,
-                    )
-                    for name in sorted(PROFILES)
-                ]
+                profile_opts = []
+                for name in sorted(PROFILES):
+                    p = PROFILES[name]
+                    thr = p.estimated_throughput_bps
+                    if thr >= 1024:
+                        rate_lbl = f"~{thr / 1024:.1f} KB/s"
+                    elif thr >= 10:
+                        rate_lbl = f"~{thr:.0f} B/s"
+                    else:
+                        rate_lbl = f"~{thr:.1f} B/s"
+                    profile_opts.append((f"{name} ({rate_lbl})", name))
                 yield Select(
                     profile_opts,
                     value=self.config.profile_name,
@@ -636,7 +701,11 @@ class AcousticModemApp(App[None]):
         self.query_one("#compose-input", Input).focus()
 
     def on_unmount(self) -> None:
+        self._tx_cancel_event.set()
         self.stop_listening()
+        if self._checkpoint_store is not None:
+            self._checkpoint_store.close()
+            self._checkpoint_store = None
 
     # ------------------------------------------------------------------
     # Device Enumeration & Session Management
@@ -690,7 +759,38 @@ class AcousticModemApp(App[None]):
         self.profile = get_profile(self.config.profile_name)
         passphrase = self.config.passphrase or None
         with self._session_lock:
-            if self.config.mode == "chat":
+            if self._checkpoint_store is not None:
+                self._checkpoint_store.close()
+                self._checkpoint_store = None
+
+            if self.profile.phy == "ofdm":
+                if not self.config.no_save:
+                    self._checkpoint_store = CheckpointStore.for_save_dir(
+                        self.config.save_dir
+                    )
+                files_dir = self.store.files_dir if self.store is not None else None
+                self._chat_session = None
+                if self.config.mode == "chat":
+                    self._arq_responder = FileTransferResponder(
+                        profile=self.profile,
+                        passphrase=passphrase,
+                        checkpoint_store=self._checkpoint_store,
+                        output_files_dir=files_dir,
+                        amplitude=self.config.amplitude,
+                        sync_threshold=self.config.sync_threshold,
+                    )
+                    self._simplex_receiver = None
+                else:
+                    self._arq_responder = None
+                    self._simplex_receiver = StreamingReceiver(
+                        profile=self.profile,
+                        passphrase=passphrase,
+                        sync_threshold=self.config.sync_threshold,
+                        checkpoint_store=self._checkpoint_store,
+                        output_files_dir=files_dir,
+                    )
+            elif self.config.mode == "chat":
+                self._arq_responder = None
                 self._chat_session = ChatSession(
                     profile=self.profile,
                     sender_name=self.config.resolved_sender_name(),
@@ -701,6 +801,7 @@ class AcousticModemApp(App[None]):
                 )
                 self._simplex_receiver = None
             else:
+                self._arq_responder = None
                 self._chat_session = None
                 self._simplex_receiver = StreamingReceiver(
                     profile=self.profile,
@@ -831,6 +932,7 @@ class AcousticModemApp(App[None]):
     def _process_rx_chunk(self, chunk: np.ndarray) -> None:
         with self._session_lock:
             chat_session = self._chat_session
+            arq_responder = self._arq_responder
             simplex_rx = self._simplex_receiver
 
         if chat_session is not None:
@@ -840,6 +942,13 @@ class AcousticModemApp(App[None]):
             self._maybe_push_level(dbfs, rx_state)
             for ev in events:
                 self._handle_chat_event(ev)
+        elif arq_responder is not None:
+            arq_events = arq_responder.feed_audio(chunk)
+            dbfs = arq_responder.receiver.last_rms_dbfs
+            rx_state = arq_responder.receiver.state
+            self._maybe_push_level(dbfs, rx_state)
+            for aev in arq_events:
+                self._handle_arq_event(aev)
         elif simplex_rx is not None:
             rx_events = simplex_rx.feed(chunk)
             dbfs = simplex_rx.last_rms_dbfs
@@ -911,6 +1020,41 @@ class AcousticModemApp(App[None]):
         elif ev.kind == "error" and ev.error:
             self._post_ui(self._append_error, f"RX error: {ev.error}")
 
+    def _handle_arq_event(self, ev: ArqEvent) -> None:
+        if ev.kind == "manifest" and ev.manifest is not None:
+            m = ev.manifest
+            self._post_ui(
+                self._append_system,
+                f"Manifest: {m.filename or 'text'} ({_format_size(m.file_size)}, "
+                f"{m.total_chunks} chunks, tid=0x{m.transfer_id:08X})",
+                False,
+            )
+        elif ev.kind == "chunk" and ev.chunk is not None:
+            self._post_ui(self._on_chunk_progress, ev.chunk, ev.sync)
+        elif ev.kind == "complete" and ev.message is not None and ev.sync is not None:
+            saved_rel: str | None = None
+            if self.store is not None:
+                saved = self.store.save(ev.message, ev.sync, self.profile.name)
+                saved_rel = saved.saved_file
+            self._post_ui(
+                self._on_incoming_message,
+                ev.message,
+                ev.sync,
+                ev.message.sender or "Peer",
+                saved_rel,
+            )
+        elif ev.kind == "tx_audio" and ev.waveform is not None:
+            if self.config.turnaround_delay_s > 0:
+                time.sleep(self.config.turnaround_delay_s)
+            self._post_ui(
+                self._append_system,
+                f"ARQ TX ({ev.tx_reason or 'arq'})",
+                True,
+            )
+            self._transmit_waveform(ev.waveform)
+        elif ev.kind == "error" and ev.error:
+            self._post_ui(self._append_error, f"RX error: {ev.error}")
+
     def _handle_simplex_event(self, ev: ReceiverEvent) -> None:
         if ev.kind == "sync" and ev.sync is not None:
             self._post_ui(self._update_sync_snr, ev.sync.snr_db)
@@ -971,7 +1115,7 @@ class AcousticModemApp(App[None]):
         clean = text.strip()
         if not clean:
             return
-        if self.config.mode == "chat":
+        if self.config.mode == "chat" and self.profile.phy != "ofdm":
             threading.Thread(
                 target=self._send_chat_worker,
                 args=(clean,),
@@ -1068,23 +1212,43 @@ class AcousticModemApp(App[None]):
 
     def _send_simplex_text_worker(self, text: str) -> None:
         try:
-            chunks = encode_text_transfer(
-                text, self.profile, passphrase=self.config.passphrase or None
-            )
-            waveform = modulate_transfer(
-                chunks, self.profile, amplitude=self.config.amplitude, repeat=1
-            )
+            if self.profile.phy == "ofdm":
+                manifest, frames = encode_v4_bytes_transfer(
+                    text.encode("utf-8"),
+                    self.profile,
+                    payload_type=PAYLOAD_TEXT,
+                    passphrase=self.config.passphrase or None,
+                )
+                waves = [
+                    w
+                    for _, w in iter_modulate_v4(
+                        list(enumerate(frames)),
+                        self.profile,
+                        amplitude=self.config.amplitude,
+                    )
+                ]
+                waveform = np.concatenate(waves) if waves else np.empty(0, dtype=np.float32)
+                n_chunks = manifest.total_chunks
+                tid = manifest.transfer_id
+            else:
+                chunks = encode_text_transfer(
+                    text, self.profile, passphrase=self.config.passphrase or None
+                )
+                waveform = modulate_transfer(
+                    chunks, self.profile, amplitude=self.config.amplitude, repeat=1
+                )
+                n_chunks = len(chunks)
+                tid = random.randint(0x10000, 0xFFFFF)
         except Exception as exc:
             self._post_ui(self._append_error, f"Encode failed: {exc}")
             return
 
-        tid = random.randint(0x10000, 0xFFFFF)
         self._post_ui(
             self._create_outgoing_card,
             tid,
             "You",
             text,
-            len(chunks),
+            n_chunks,
             bool(self.config.passphrase),
             "Broadcasting…",
         )
@@ -1098,11 +1262,112 @@ class AcousticModemApp(App[None]):
 
     def _send_file_worker(self, path_str: str) -> None:
         file_path = Path(path_str).expanduser()
+        if self.profile.phy == "ofdm":
+            try:
+                manifest, _, cipher = prepare_v4_file_transfer(
+                    file_path,
+                    self.profile,
+                    passphrase=self.config.passphrase or None,
+                    binary=True,
+                    max_bytes=self.profile.max_transfer_bytes,
+                )
+            except (FileNotFoundError, ValueError, FramingError, OSError) as exc:
+                self._post_ui(self._append_error, f"File send failed: {exc}")
+                return
+
+            tid = manifest.transfer_id
+            size_bytes = manifest.file_size
+            total_chunks = manifest.total_chunks
+            label = f"[File: {file_path.name} ({_format_size(size_bytes)}, tid={tid:08X})]"
+            self._post_ui(
+                self._create_outgoing_card,
+                tid,
+                self.config.resolved_sender_name(),
+                label,
+                total_chunks,
+                bool(self.config.passphrase),
+                "Streaming file…",
+            )
+            self._tx_cancel_event.clear()
+            t0 = time.monotonic()
+            sent_chunks = 0
+
+            def _on_tx_chunk(c_idx: int, _nsamp: int) -> None:
+                nonlocal sent_chunks
+                if c_idx < 0:
+                    return
+                sent_chunks += 1
+                elapsed = max(1e-3, time.monotonic() - t0)
+                bytes_done = min(size_bytes, sent_chunks * manifest.raw_chunk_size)
+                rate = bytes_done / elapsed
+                eta = max(0.0, (size_bytes - bytes_done) / rate) if rate > 0 else None
+                pct = (sent_chunks / max(1, total_chunks)) * 100.0
+                self._post_ui(
+                    self._update_tx_telemetry,
+                    f"TX {sent_chunks}/{total_chunks} ({rate / 1024:.1f} KB/s | ETA {_format_eta(eta)} | {tid:08X})",
+                    pct,
+                )
+
+            wave_iter = iter_modulate_v4(
+                iter_encode_v4_file(
+                    file_path,
+                    self.profile,
+                    manifest=manifest,
+                    cipher=cipher,
+                    include_manifest=True,
+                ),
+                self.profile,
+                amplitude=self.config.amplitude,
+            )
+            cancelled = False
+            try:
+                with self._tx_lock:
+                    self._tx_mute.set()
+                    self._post_ui(self._set_modem_state, "TX")
+                    try:
+                        if isinstance(self.audio_backend, DefaultAudioBackend):
+                            play_audio_stream(
+                                wave_iter,
+                                self.profile.sample_rate,
+                                device=self.config.output_device,
+                                on_chunk_played=_on_tx_chunk,
+                                stop_event=self._tx_cancel_event,
+                            )
+                        else:
+                            for c_idx, chunk_wave in wave_iter:
+                                if self._tx_cancel_event.is_set():
+                                    break
+                                self.audio_backend.play(
+                                    chunk_wave,
+                                    self.profile.sample_rate,
+                                    device=self.config.output_device,
+                                )
+                                _on_tx_chunk(c_idx, len(chunk_wave))
+                        cancelled = self._tx_cancel_event.is_set()
+                        if not cancelled and self.config.tx_cooldown_s > 0:
+                            self._post_ui(self._set_modem_state, "COOLDOWN")
+                            time.sleep(self.config.tx_cooldown_s)
+                    finally:
+                        self._tx_mute.clear()
+                        self._post_ui(
+                            self._set_modem_state,
+                            "LISTENING" if self._listening else "STOPPED",
+                        )
+            except Exception as exc:
+                self._post_ui(self._append_error, f"File transmit failed: {exc}")
+                self._post_ui(self._update_outgoing_card_status, tid, "✗ TX Error")
+                return
+
+            status = "✗ Cancelled" if cancelled else "✓ File Sent"
+            self._post_ui(self._update_outgoing_card_status, tid, status)
+            return
+
         try:
             chunks = encode_file_transfer(
                 file_path,
                 self.profile,
                 passphrase=self.config.passphrase or None,
+                max_bytes=self.profile.max_transfer_bytes,
             )
             waveform = modulate_transfer(
                 chunks, self.profile, amplitude=self.config.amplitude, repeat=1
@@ -1188,6 +1453,10 @@ class AcousticModemApp(App[None]):
             f"Floor: {floor:5.1f} dB | Sync SNR: {snr_db:.1f} dB"
         )
 
+    def _update_tx_telemetry(self, label: str, pct: float) -> None:
+        self.query_one("#chunk-label", Static).update(label)
+        self.query_one("#chunk-bar", ProgressBar).update(progress=pct)
+
     def _on_chunk_progress(
         self,
         progress: ChunkProgress,
@@ -1196,14 +1465,27 @@ class AcousticModemApp(App[None]):
         if sync is not None:
             self._update_sync_snr(sync.snr_db)
         pct = (progress.received_count / max(1, progress.total_chunks)) * 100.0
+        tid_str = (
+            f"0x{progress.transfer_id:08X}"
+            if self.profile.phy == "ofdm"
+            else f"0x{progress.transfer_id:04X}"
+        )
+        if progress.throughput_bps > 0:
+            rate_eta = (
+                f" | {progress.throughput_bps / 1024:.1f} KB/s | "
+                f"ETA {_format_eta(progress.eta_seconds)}"
+            )
+        else:
+            rate_eta = ""
         self.query_one("#chunk-label", Static).update(
-            f"Chunks: {progress.received_count}/{progress.total_chunks} (0x{progress.transfer_id:04X})"
+            f"Chunks: {progress.received_count}/{progress.total_chunks} ({tid_str}){rate_eta}"
         )
         self.query_one("#chunk-bar", ProgressBar).update(progress=pct)
         dup = " [dup]" if progress.duplicate else ""
+        res = " [resumed]" if progress.resumed else ""
         self._append_system(
             f"Chunk {progress.received_count}/{progress.total_chunks} "
-            f"(idx={progress.chunk_index}, FEC={progress.body_errors_corrected} B){dup}",
+            f"(idx={progress.chunk_index}, FEC={progress.body_errors_corrected} B){rate_eta}{res}{dup}",
             verbose=True,
         )
 
@@ -1332,12 +1614,34 @@ class AcousticModemApp(App[None]):
         else:
             self.start_listening()
 
+    def action_cancel_tx(self) -> None:
+        self._tx_cancel_event.set()
+        self._append_system("Requested cancellation of active transmission.", verbose=False)
+
     def action_open_file_modal(self) -> None:
         def _on_result(path_str: str | None) -> None:
             if path_str:
                 self.send_file_path(path_str)
 
-        self.push_screen(SendFileModal(), _on_result)
+        self.push_screen(SendFileModal(profile=self.profile), _on_result)
+
+    def _show_transfers(self) -> None:
+        cp_store = CheckpointStore.for_save_dir(self.config.save_dir)
+        try:
+            items = cp_store.list_transfers()
+            if not items:
+                self._append_system("No incomplete resumable transfers.", verbose=False)
+                return
+            for t in items:
+                spec = cp_store.missing_chunks_spec(t.transfer_id)
+                self._append_system(
+                    f"Checkpoint 0x{t.transfer_id:08X}: {t.filename or '(no manifest)'} "
+                    f"{t.received_chunks}/{t.total_chunks} ({t.percent_complete:.1f}%) "
+                    f"missing=[{spec}]",
+                    verbose=False,
+                )
+        finally:
+            cp_store.close()
 
     def _handle_compose_submit(self) -> None:
         inp = self.query_one("#compose-input", Input)
@@ -1347,6 +1651,12 @@ class AcousticModemApp(App[None]):
             return
         if raw in ("/quit", "/exit"):
             self.exit()
+            return
+        if raw == "/cancel":
+            self.action_cancel_tx()
+            return
+        if raw == "/transfers":
+            self._show_transfers()
             return
         if raw == "/clear":
             feed = self.query_one("#message-feed", VerticalScroll)

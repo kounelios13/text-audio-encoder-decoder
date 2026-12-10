@@ -115,7 +115,38 @@ acoustic-modem web --host 0.0.0.0 --port 8443 --https --save-dir ./inbox
 
 ---
 
-## 6. Audio Tips for Best Range (2–5+ m)
+## 6. High-Throughput OFDM Large-File Testing (5–10+ MB, Protocol v4)
+
+### Offline 5 MB+ Streaming WAV Round-Trip (`ofdm-cable`)
+```bash
+# Encode a 5 MB+ binary file in constant RAM
+acoustic-modem encode-wav --file big_archive.zip --profile ofdm-cable --passphrase "test-key" -o big.wav
+
+# Stream-decode in bounded RAM with SQLite checkpoint support
+acoustic-modem decode-wav big.wav --profile ofdm-cable --passphrase "test-key" --save-dir ./inbox -o recovered.zip
+```
+
+### Two-Way Superframe Windowed ARQ (`--arq`)
+```bash
+# Terminal 1 (Receiver with automatic window ACK / bitmap NACK replies)
+acoustic-modem listen --profile ofdm-cable --arq --passphrase "test-key" --save-dir ./inbox
+
+# Terminal 2 (Sender with selective missing-chunk retransmission)
+acoustic-modem send --file big_archive.zip --profile ofdm-cable --arq --passphrase "test-key"
+```
+
+### Resumable Checkpoints & Manual Selective Resume
+```bash
+# List incomplete transfers and missing chunk specs
+acoustic-modem transfers --save-dir ./inbox
+
+# Re-transmit only missing chunks from an interrupted transfer
+acoustic-modem send --file big_archive.zip --profile ofdm-cable --transfer-id A1B2C3D4 --chunks 12-18,44
+```
+
+---
+
+## 7. Audio Tips for Best Range (2–5+ m)
 
 - **Windows 11:** Go to **Settings → System → Sound → Microphone → Audio Enhancements** and turn it **Off** (Voice Clarity / noise suppression can filter out FSK tones).
 - **Linux:** Disable PipeWire/PulseAudio echo-cancellation or noise-suppression filters on the active mic if SNR looks low.

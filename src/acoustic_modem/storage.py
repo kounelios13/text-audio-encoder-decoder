@@ -53,16 +53,34 @@ class MessageStore:
         saved_rel: str | None = None
         if message.payload_type == "file":
             self.files_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = Path(message.filename or "received.bin").name
-            ts_prefix = now.strftime("%Y%m%dT%H%M%S_%fZ")
-            unique_name = f"{ts_prefix}_{safe_name}"
-            file_path = self.files_dir / unique_name
-            file_path.write_bytes(message.data)
-            saved_rel = f"files/{unique_name}"
+            if message.saved_path:
+                src_path = Path(message.saved_path)
+                files_root = self.files_dir.resolve()
+                src_resolved = src_path.resolve()
+                if src_resolved.parent == files_root:
+                    saved_rel = f"files/{src_resolved.name}"
+                else:
+                    safe_name = Path(message.filename or src_path.name or "received.bin").name
+                    ts_prefix = now.strftime("%Y%m%dT%H%M%S_%fZ")
+                    unique_name = f"{ts_prefix}_{safe_name}"
+                    dest_path = self.files_dir / unique_name
+                    import shutil
+                    shutil.copyfile(src_path, dest_path)
+                    saved_rel = f"files/{unique_name}"
+            else:
+                safe_name = Path(message.filename or "received.bin").name
+                ts_prefix = now.strftime("%Y%m%dT%H%M%S_%fZ")
+                unique_name = f"{ts_prefix}_{safe_name}"
+                file_path = self.files_dir / unique_name
+                file_path.write_bytes(message.data)
+                saved_rel = f"files/{unique_name}"
 
-        size_bytes = (
-            len(message.data) if message.data else len(message.text.encode("utf-8"))
-        )
+        if message.size_bytes is not None:
+            size_bytes = message.size_bytes
+        else:
+            size_bytes = (
+                len(message.data) if message.data else len(message.text.encode("utf-8"))
+            )
 
         record = StoredMessage(
             timestamp_utc=ts_iso,

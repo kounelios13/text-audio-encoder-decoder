@@ -1,32 +1,50 @@
-"""Command-line interface for Acoustic Modem v2."""
+"""Command-line interface for Acoustic Modem (Protocols v3 & v4)."""
+
+from __future__ import annotations
 
 import argparse
 from pathlib import Path
 import queue
 import random
+import shutil
 import sys
 import threading
 import time
+
+import numpy as np
 
 from .audio_io import (
     AudioIOError,
     ReceiverEvent,
     _import_sounddevice,
+    decode_wav_stream,
+    iter_modulate_v4,
     list_audio_devices,
     listen_microphone,
     play_audio,
+    play_audio_stream,
     read_wav,
     write_wav,
+    write_wav_stream,
 )
 from .chat import ChatSession
+from .checkpoints import CheckpointStore
 from .crypto import DecryptionError
 from .dsp import DSPError, decode_audio_buffer, modulate_transfer
+from .file_arq import ArqEvent, FileTransferResponder, FileTransferSession
 from .framing import (
+    PAYLOAD_TEXT,
     FramingError,
     encode_file_transfer,
     encode_text_transfer,
 )
-from .profiles import DEFAULT_PROFILE, PROFILES, get_profile
+from .framing_v4 import (
+    encode_v4_bytes_transfer,
+    iter_encode_v4_file,
+    parse_chunk_ranges,
+    prepare_v4_file_transfer,
+)
+from .profiles import DEFAULT_PROFILE, PROFILES, AudioProfile, get_profile
 from .storage import MessageStore
 
 
@@ -38,24 +56,52 @@ def _parse_device(raw: str | None) -> int | str | None:
     return raw
 
 
-def _load_text_input(text: str | None, file_path: str | None) -> str:
-    if text is not None and file_path is not None:
-        raise ValueError("Provide either inline text or --file, not both")
-    if text is None and file_path is None:
-        raise ValueError("Provide either inline text or --file")
-    if file_path is not None:
-        path = Path(file_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Input file not found: {path}")
-        return path.read_text(encoding="utf-8")
-    assert text is not None
-    return text
+def _parse_transfer_id(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    return int(cleaned, 16) & 0xFFFFFFFF
+
+
+def _format_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
+def _format_mmss(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "--:--"
+    total = int(round(seconds))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
 
 
 def _validate_amplitude(amplitude: float) -> float:
     if not (0.0 < amplitude <= 1.0):
         raise ValueError(f"Amplitude must be in (0.0, 1.0], got {amplitude}")
     return amplitude
+
+
+def _warn_long_duration(est_seconds: float, assume_yes: bool) -> bool:
+    """Warn if estimated transfer exceeds 30 minutes; return False if user declines."""
+    if est_seconds <= 1800.0:
+        return True
+    print(
+        f"Warning: Estimated transfer duration is {_format_mmss(est_seconds)} (> 30 min).",
+        file=sys.stderr,
+    )
+    if assume_yes or not sys.stdin.isatty():
+        return True
+    ans = input("Continue? [y/N] ").strip().lower()
+    return ans in ("y", "yes")
 
 
 def _cmd_devices() -> int:
@@ -81,11 +127,17 @@ def _cmd_devices() -> int:
     return 0
 
 
-def _build_transfer_chunks(args: argparse.Namespace, profile) -> tuple[list[bytes], str]:
+def _build_transfer_chunks(args: argparse.Namespace, profile: AudioProfile) -> tuple[list[bytes], str]:
     if args.text is not None and args.file is not None:
         raise ValueError("Provide either inline text or --file, not both")
     if args.text is None and args.file is None:
         raise ValueError("Provide either inline text or --file")
+
+    max_bytes = (
+        args.max_bytes
+        if getattr(args, "max_bytes", None) is not None
+        else profile.max_transfer_bytes
+    )
 
     if args.file is not None:
         path = Path(args.file)
@@ -93,22 +145,227 @@ def _build_transfer_chunks(args: argparse.Namespace, profile) -> tuple[list[byte
             raise FileNotFoundError(f"Input file not found: {path}")
         binary_flag = True if getattr(args, "binary", False) else None
         chunks = encode_file_transfer(
-            path, profile, passphrase=args.passphrase, binary=binary_flag
+            path,
+            profile,
+            passphrase=args.passphrase,
+            max_bytes=max_bytes,
+            binary=binary_flag,
         )
         desc = f"{path.name} ({path.stat().st_size} bytes)"
         return chunks, desc
 
     assert args.text is not None
-    chunks = encode_text_transfer(args.text, profile, passphrase=args.passphrase)
+    chunks = encode_text_transfer(
+        args.text, profile, passphrase=args.passphrase, max_bytes=max_bytes
+    )
     desc = f"{len(args.text.encode('utf-8'))} bytes"
     return chunks, desc
+
+
+def _send_ofdm_arq(args: argparse.Namespace, profile: AudioProfile, amplitude: float) -> int:
+    if args.file is None:
+        raise ValueError("--arq requires --file on OFDM profiles")
+    max_bytes = args.max_bytes if args.max_bytes is not None else profile.max_transfer_bytes
+    tid = _parse_transfer_id(args.transfer_id)
+    binary_flag = True if getattr(args, "binary", False) else None
+
+    session = FileTransferSession(
+        args.file,
+        profile,
+        passphrase=args.passphrase,
+        amplitude=amplitude,
+        binary=binary_flag,
+        max_bytes=max_bytes,
+        transfer_id=tid,
+    )
+    est_s = profile.estimate_transfer_duration_s(session.manifest.file_size)
+    if not _warn_long_duration(est_s, args.yes):
+        print("Transfer cancelled.")
+        return 0
+
+    out_dev = _parse_device(args.device)
+    in_dev = _parse_device(args.input_device)
+    arq_timeout_s = args.arq_timeout or max(5.0, profile.ack_timeout_s)
+    sd = _import_sounddevice()
+
+    print(
+        f"ARQ TX: {Path(args.file).name} ({_format_bytes(session.manifest.file_size)}, "
+        f"{session.total_chunks} chunks, profile={profile.name}, "
+        f"tid={session.transfer_id:08X}, est={_format_mmss(est_s)})"
+    )
+
+    def _tx_burst(burst_iter) -> None:
+        play_audio_stream(burst_iter, profile.sample_rate, device=out_dev)
+        time.sleep(0.35)  # post-TX reverb cooldown
+
+    def _rx_feedback() -> list[ArqEvent]:
+        audio_q: queue.Queue[np.ndarray] = queue.Queue()
+
+        def _cb(indata, frames, time_info, status):  # noqa: ARG001
+            audio_q.put(indata[:, 0].copy())
+
+        deadline = time.monotonic() + arq_timeout_s
+        collected: list[np.ndarray] = []
+        with sd.InputStream(
+            samplerate=profile.sample_rate,
+            channels=1,
+            dtype="float32",
+            device=in_dev,
+            blocksize=0,
+            latency="high",
+            callback=_cb,
+        ):
+            while time.monotonic() < deadline:
+                try:
+                    blk = audio_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                collected.append(blk)
+                evs = session.decode_feedback_events(blk)
+                if evs:
+                    return evs
+        if collected:
+            return session.decode_feedback_events(np.zeros(int(0.35 * profile.sample_rate), dtype=np.float32))
+        return []
+
+    result = session.run_arq_transfer(
+        _tx_burst,
+        _rx_feedback,
+        on_status=lambda msg: print(f"  [ARQ] {msg}"),
+    )
+    if result.delivered:
+        print(
+            f"Transfer delivered! tid={result.transfer_id:08X} | "
+            f"chunks={result.total_chunks} | retransmitted={result.retransmitted_chunks}"
+        )
+        return 0
+    print(
+        f"Transfer unconfirmed (no final ACK). tid={result.transfer_id:08X} | "
+        f"retransmitted={result.retransmitted_chunks}",
+        file=sys.stderr,
+    )
+    return 1
 
 
 def _cmd_send(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
     amplitude = _validate_amplitude(args.amplitude)
-    chunks, desc = _build_transfer_chunks(args, profile)
 
+    if profile.phy == "ofdm":
+        if args.text is not None and args.file is not None:
+            raise ValueError("Provide either inline text or --file, not both")
+        if args.text is None and args.file is None:
+            raise ValueError("Provide either inline text or --file")
+
+        if args.arq:
+            return _send_ofdm_arq(args, profile, amplitude)
+
+        max_bytes = (
+            args.max_bytes if args.max_bytes is not None else profile.max_transfer_bytes
+        )
+        tid = _parse_transfer_id(args.transfer_id)
+        out_dev = _parse_device(args.device)
+
+        if args.file is not None:
+            file_path = Path(args.file)
+            binary_flag = True if getattr(args, "binary", False) else None
+            manifest, _, cipher = prepare_v4_file_transfer(
+                file_path,
+                profile,
+                passphrase=args.passphrase,
+                binary=binary_flag,
+                max_bytes=max_bytes,
+                transfer_id=tid,
+            )
+            selected_chunks = (
+                parse_chunk_ranges(args.chunks, total_chunks=manifest.total_chunks)
+                if args.chunks
+                else None
+            )
+            n_send = len(selected_chunks) if selected_chunks is not None else manifest.total_chunks
+            est_bytes = min(manifest.file_size, n_send * manifest.raw_chunk_size)
+            est_s = profile.estimate_transfer_duration_s(est_bytes, repeat=args.repeat)
+            if not _warn_long_duration(est_s, args.yes):
+                print("Transfer cancelled.")
+                return 0
+
+            print(
+                f"Streaming {file_path.name} ({_format_bytes(manifest.file_size)}, "
+                f"profile={profile.name}, chunks={n_send}/{manifest.total_chunks}, "
+                f"repeat={args.repeat}x, tid={manifest.transfer_id:08X}, est={_format_mmss(est_s)})..."
+            )
+            t0 = time.monotonic()
+            sent_chunks = 0
+
+            def _on_chunk(c_idx: int, _n_samp: int) -> None:
+                nonlocal sent_chunks
+                if c_idx < 0:
+                    return
+                sent_chunks += 1
+                elapsed = max(1e-3, time.monotonic() - t0)
+                bytes_done = min(est_bytes, sent_chunks * manifest.raw_chunk_size)
+                rate = bytes_done / elapsed
+                eta = max(0.0, (est_bytes - bytes_done) / rate) if rate > 0 else None
+                sys.stdout.write(
+                    f"\r[TX {sent_chunks}/{n_send * args.repeat}] "
+                    f"{_format_bytes(bytes_done)} / {_format_bytes(est_bytes)} | "
+                    f"{rate / 1024:.1f} KB/s | ETA {_format_mmss(eta)} | "
+                    f"tid={manifest.transfer_id:08X}   "
+                )
+                sys.stdout.flush()
+
+            def _all_frames():
+                for _ in range(args.repeat):
+                    yield from iter_encode_v4_file(
+                        file_path,
+                        profile,
+                        manifest=manifest,
+                        cipher=cipher,
+                        chunk_indices=selected_chunks,
+                        include_manifest=True,
+                    )
+
+            play_audio_stream(
+                iter_modulate_v4(_all_frames(), profile, amplitude=amplitude),
+                profile.sample_rate,
+                device=out_dev,
+                on_chunk_played=_on_chunk,
+            )
+            sys.stdout.write("\n")
+            print("Transmission complete.")
+            return 0
+
+        # Inline text on OFDM profile
+        assert args.text is not None
+        raw = args.text.encode("utf-8")
+        manifest, frames = encode_v4_bytes_transfer(
+            raw,
+            profile,
+            payload_type=PAYLOAD_TEXT,
+            passphrase=args.passphrase,
+            max_bytes=max_bytes,
+            transfer_id=tid,
+        )
+        print(
+            f"Transmitting {len(raw)} bytes (profile={profile.name}, "
+            f"chunks={manifest.total_chunks}, tid={manifest.transfer_id:08X})..."
+        )
+
+        def _text_frames():
+            for _ in range(args.repeat):
+                for i, f in enumerate(frames):
+                    yield i, f
+
+        play_audio_stream(
+            iter_modulate_v4(_text_frames(), profile, amplitude=amplitude),
+            profile.sample_rate,
+            device=out_dev,
+        )
+        print("Transmission complete.")
+        return 0
+
+    # Legacy FSK / MFSK (Protocol v3)
+    chunks, desc = _build_transfer_chunks(args, profile)
     waveform = modulate_transfer(
         chunks, profile, amplitude=amplitude, repeat=args.repeat
     )
@@ -127,14 +384,28 @@ def _cmd_send(args: argparse.Namespace) -> int:
 def _cmd_listen(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
     store = None if args.no_save else MessageStore(args.save_dir)
+    cp_store = (
+        CheckpointStore.for_save_dir(args.save_dir)
+        if (profile.phy == "ofdm" and not args.no_save)
+        else None
+    )
     device = _parse_device(args.device)
+    out_dev = _parse_device(args.output_device)
+    amplitude = _validate_amplitude(args.amplitude)
 
-    print(f"Acoustic Modem v2 Listener — profile={profile.name} ({profile.sample_rate} Hz)")
+    print(
+        f"Acoustic Modem Listener — profile={profile.name} "
+        f"({profile.phy.upper()}, {profile.sample_rate} Hz)"
+    )
     print(f"Encryption: {'enabled (passphrase set)' if args.passphrase else 'disabled (plaintext)'}")
     if store is not None:
         print(f"Auto-save inbox: {store.save_dir.resolve()}")
     else:
         print("Auto-save inbox: disabled (--no-save)")
+    if cp_store is not None:
+        print(f"Resumable checkpoints: {cp_store.db_path.resolve()}")
+    if args.arq and profile.phy == "ofdm":
+        print("Superframe ARQ responder: ENABLED (auto ACK / bitmap NACK)")
     print("Tip: Disable OS mic Noise Suppression / Windows Voice Clarity for best range.")
     print("Press Ctrl+C to stop.\n")
 
@@ -144,7 +415,7 @@ def _cmd_listen(args: argparse.Namespace) -> int:
     def _clear_level_line() -> None:
         nonlocal level_line_active
         if level_line_active:
-            sys.stdout.write("\r" + " " * 60 + "\r")
+            sys.stdout.write("\r" + " " * 78 + "\r")
             sys.stdout.flush()
             level_line_active = False
 
@@ -167,6 +438,13 @@ def _cmd_listen(args: argparse.Namespace) -> int:
                 f"[SYNC] Chirp detected (SNR: {event.sync.snr_db:.1f} dB, "
                 f"score: {event.sync.correlation_score:.2f})"
             )
+        elif event.kind == "manifest" and event.manifest is not None:
+            m = event.manifest
+            print(
+                f"[MANIFEST] tid={m.transfer_id:08X} | {m.filename or 'text'} "
+                f"({_format_bytes(m.file_size)}, {m.total_chunks} chunks, "
+                f"enc={'yes' if m.encrypted else 'no'})"
+            )
         elif event.kind == "header" and event.header is not None:
             h = event.header
             chunk_str = (
@@ -183,17 +461,25 @@ def _cmd_listen(args: argparse.Namespace) -> int:
         elif event.kind == "chunk" and event.chunk is not None:
             c = event.chunk
             dup_str = " [duplicate]" if c.duplicate else ""
+            res_str = " [resumed]" if c.resumed else ""
+            tid_fmt = f"0x{c.transfer_id:08X}" if profile.phy == "ofdm" else f"0x{c.transfer_id:04X}"
+            rate_str = (
+                f" | {c.throughput_bps / 1024:.1f} KB/s | ETA {_format_mmss(c.eta_seconds)}"
+                if c.throughput_bps > 0
+                else ""
+            )
             print(
                 f"[CHUNK {c.received_count}/{c.total_chunks}] "
-                f"transfer=0x{c.transfer_id:04X} (idx={c.chunk_index}, "
-                f"fec={c.body_errors_corrected} B){dup_str}"
+                f"transfer={tid_fmt} (idx={c.chunk_index}, "
+                f"fec={c.body_errors_corrected} B){rate_str}{res_str}{dup_str}"
             )
         elif event.kind == "message" and event.message is not None and event.sync is not None:
             m = event.message
             fec_total = m.header_errors_corrected + m.body_errors_corrected
+            size_b = m.size_bytes if m.size_bytes is not None else len(m.data)
             if m.payload_type == "file":
                 print(
-                    f"[FILE] {m.filename} ({len(m.data)} bytes, "
+                    f"[FILE] {m.filename} ({_format_bytes(size_b)}, "
                     f"chunks={m.total_chunks}, FEC={fec_total} B, "
                     f"sha256={m.sha256[:12]}...)"
                 )
@@ -210,17 +496,88 @@ def _cmd_listen(args: argparse.Namespace) -> int:
             print(f"[ERROR] {event.error}")
 
     try:
-        listen_microphone(
-            profile=profile,
-            on_event=_on_event,
-            passphrase=args.passphrase,
-            device=device,
-            on_level=_on_level,
-            sync_threshold=args.threshold,
-        )
+        if args.arq and profile.phy == "ofdm":
+            sd = _import_sounddevice()
+            tx_mute = threading.Event()
+            audio_q: queue.Queue[np.ndarray] = queue.Queue()
+            responder = FileTransferResponder(
+                profile,
+                passphrase=args.passphrase,
+                checkpoint_store=cp_store,
+                output_files_dir=store.files_dir if store is not None else None,
+                amplitude=amplitude,
+                sync_threshold=args.threshold,
+            )
+
+            def _cb(indata, frames, time_info, status):  # noqa: ARG001
+                if tx_mute.is_set():
+                    return
+                audio_q.put(indata[:, 0].copy())
+
+            with sd.InputStream(
+                samplerate=profile.sample_rate,
+                channels=1,
+                dtype="float32",
+                device=device,
+                blocksize=0,
+                latency="high",
+                callback=_cb,
+            ):
+                while True:
+                    try:
+                        chunk = audio_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    arq_evs = responder.feed_audio(chunk)
+                    _on_level(responder.receiver.last_rms_dbfs)
+                    for aev in arq_evs:
+                        _clear_level_line()
+                        if aev.kind == "manifest" and aev.manifest is not None:
+                            print(
+                                f"[MANIFEST] tid={aev.manifest.transfer_id:08X} | "
+                                f"{aev.manifest.filename or 'text'} "
+                                f"({_format_bytes(aev.manifest.file_size)}, "
+                                f"{aev.manifest.total_chunks} chunks)"
+                            )
+                        elif aev.kind == "chunk" and aev.chunk is not None:
+                            c = aev.chunk
+                            print(
+                                f"[CHUNK {c.received_count}/{c.total_chunks}] "
+                                f"tid={c.transfer_id:08X} idx={c.chunk_index}"
+                            )
+                        elif aev.kind == "complete" and aev.message is not None and aev.sync is not None:
+                            print(f"[COMPLETE] {aev.message.text} (sha256={aev.message.sha256[:12]}...)")
+                            if store is not None:
+                                saved = store.save(aev.message, aev.sync, profile.name)
+                                if saved.saved_file:
+                                    print(f"[SAVED FILE] -> {store.save_dir / saved.saved_file}")
+                        elif aev.kind == "tx_audio" and aev.waveform is not None:
+                            print(f"[ARQ TX] Sending {aev.tx_reason} (missing={list(aev.missing_chunks)})")
+                            tx_mute.set()
+                            try:
+                                time.sleep(0.25)
+                                play_audio(aev.waveform, profile.sample_rate, device=out_dev)
+                                time.sleep(0.35)
+                            finally:
+                                tx_mute.clear()
+                        elif aev.kind == "error":
+                            print(f"[ERROR] {aev.error}")
+        else:
+            listen_microphone(
+                profile=profile,
+                on_event=_on_event,
+                passphrase=args.passphrase,
+                device=device,
+                on_level=_on_level,
+                sync_threshold=args.threshold,
+                checkpoint_store=cp_store,
+                output_files_dir=store.files_dir if store is not None else None,
+            )
     except KeyboardInterrupt:
         pass
     finally:
+        if cp_store is not None:
+            cp_store.close()
         _clear_level_line()
         print("Listener stopped.")
     return 0
@@ -229,8 +586,92 @@ def _cmd_listen(args: argparse.Namespace) -> int:
 def _cmd_encode_wav(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
     amplitude = _validate_amplitude(args.amplitude)
-    chunks, desc = _build_transfer_chunks(args, profile)
 
+    if profile.phy == "ofdm":
+        if args.text is not None and args.file is not None:
+            raise ValueError("Provide either inline text or --file, not both")
+        if args.text is None and args.file is None:
+            raise ValueError("Provide either inline text or --file")
+
+        max_bytes = (
+            args.max_bytes if args.max_bytes is not None else profile.max_transfer_bytes
+        )
+        tid = _parse_transfer_id(args.transfer_id)
+
+        if args.file is not None:
+            file_path = Path(args.file)
+            binary_flag = True if getattr(args, "binary", False) else None
+            manifest, _, cipher = prepare_v4_file_transfer(
+                file_path,
+                profile,
+                passphrase=args.passphrase,
+                binary=binary_flag,
+                max_bytes=max_bytes,
+                transfer_id=tid,
+            )
+            selected_chunks = (
+                parse_chunk_ranges(args.chunks, total_chunks=manifest.total_chunks)
+                if args.chunks
+                else None
+            )
+
+            def _frames():
+                for _ in range(args.repeat):
+                    yield from iter_encode_v4_file(
+                        file_path,
+                        profile,
+                        manifest=manifest,
+                        cipher=cipher,
+                        chunk_indices=selected_chunks,
+                        include_manifest=True,
+                    )
+
+            out_path, total_samples = write_wav_stream(
+                args.output,
+                iter_modulate_v4(_frames(), profile, amplitude=amplitude),
+                profile.sample_rate,
+            )
+            desc = f"{file_path.name} ({_format_bytes(manifest.file_size)})"
+            n_chunks = (
+                len(selected_chunks)
+                if selected_chunks is not None
+                else manifest.total_chunks
+            )
+        else:
+            assert args.text is not None
+            raw = args.text.encode("utf-8")
+            manifest, frames = encode_v4_bytes_transfer(
+                raw,
+                profile,
+                payload_type=PAYLOAD_TEXT,
+                passphrase=args.passphrase,
+                max_bytes=max_bytes,
+                transfer_id=tid,
+            )
+
+            def _text_frames():
+                for _ in range(args.repeat):
+                    for i, f in enumerate(frames):
+                        yield i, f
+
+            out_path, total_samples = write_wav_stream(
+                args.output,
+                iter_modulate_v4(_text_frames(), profile, amplitude=amplitude),
+                profile.sample_rate,
+            )
+            desc = f"{len(raw)} bytes"
+            n_chunks = manifest.total_chunks
+
+        duration_s = total_samples / profile.sample_rate
+        print(f"WAV written: {out_path}")
+        print(
+            f"Profile: {profile.name} | Payload: {desc} | Chunks: {n_chunks} | "
+            f"Transfer ID: {manifest.transfer_id:08X} | Repeat: {args.repeat}x | "
+            f"Encrypted: {'yes' if args.passphrase else 'no'} | Duration: {duration_s:.2f}s"
+        )
+        return 0
+
+    chunks, desc = _build_transfer_chunks(args, profile)
     waveform = modulate_transfer(
         chunks, profile, amplitude=amplitude, repeat=args.repeat
     )
@@ -248,13 +689,32 @@ def _cmd_encode_wav(args: argparse.Namespace) -> int:
 
 def _cmd_decode_wav(args: argparse.Namespace) -> int:
     profile = get_profile(args.profile)
-    samples, _ = read_wav(args.wav, target_sample_rate=profile.sample_rate)
-    msg, sync = decode_audio_buffer(
-        samples,
-        profile,
-        passphrase=args.passphrase,
-        sync_threshold=args.threshold,
-    )
+
+    if profile.phy == "ofdm":
+        store = MessageStore(args.save_dir) if args.save_dir else None
+        cp_store = CheckpointStore.for_save_dir(args.save_dir) if args.save_dir else None
+        out_files_dir = store.files_dir if store is not None else None
+        try:
+            msg, sync = decode_wav_stream(
+                args.wav,
+                profile,
+                passphrase=args.passphrase,
+                checkpoint_store=cp_store,
+                output_files_dir=out_files_dir,
+                sync_threshold=args.threshold,
+            )
+        finally:
+            if cp_store is not None:
+                cp_store.close()
+    else:
+        store = MessageStore(args.save_dir) if args.save_dir else None
+        samples, _ = read_wav(args.wav, target_sample_rate=profile.sample_rate)
+        msg, sync = decode_audio_buffer(
+            samples,
+            profile,
+            passphrase=args.passphrase,
+            sync_threshold=args.threshold,
+        )
 
     fec_total = msg.header_errors_corrected + msg.body_errors_corrected
     print(
@@ -269,20 +729,70 @@ def _cmd_decode_wav(args: argparse.Namespace) -> int:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if msg.payload_type == "file":
-            out_path.write_bytes(msg.data)
+            if msg.saved_path and Path(msg.saved_path).exists():
+                shutil.copyfile(msg.saved_path, out_path)
+            else:
+                out_path.write_bytes(msg.data)
             print(f"Saved binary file to: {out_path}")
         else:
             out_path.write_text(msg.text, encoding="utf-8")
             print(f"Saved text to: {out_path}")
 
-    if args.save_dir:
-        store = MessageStore(args.save_dir)
+    if store is not None:
         saved = store.save(msg, sync, profile.name)
         if saved.saved_file:
             print(f"Saved file to inbox: {store.save_dir / saved.saved_file}")
         print(f"Saved to inbox: {store.jsonl_path}")
 
     return 0
+
+
+def _cmd_transfers(args: argparse.Namespace) -> int:
+    cp_store = CheckpointStore.for_save_dir(args.save_dir)
+    try:
+        if args.delete:
+            tid = _parse_transfer_id(args.delete)
+            assert tid is not None
+            removed = cp_store.delete_transfer(tid)
+            if removed:
+                print(f"Deleted transfer checkpoint {tid:08X}.")
+            else:
+                print(f"Transfer checkpoint {tid:08X} not found.")
+            return 0
+
+        if args.prune:
+            removed = cp_store.prune_stale(older_than_days=args.older_than_days)
+            print(
+                f"Pruned {removed} stale transfer checkpoint(s) "
+                f"(older than {args.older_than_days:g} days)."
+            )
+            return 0
+
+        transfers = cp_store.list_transfers()
+        if not transfers:
+            print("No incomplete resumable transfers.")
+            return 0
+
+        print(
+            f"{'Transfer ID':<12} {'Profile':<16} {'Progress':<18} "
+            f"{'File':<24} Missing Chunks"
+        )
+        print("-" * 88)
+        for t in transfers:
+            pct = f"{t.received_chunks}/{t.total_chunks} ({t.percent_complete:4.1f}%)"
+            name = (t.filename or "(awaiting manifest)")[:24]
+            spec = cp_store.missing_chunks_spec(t.transfer_id) if t.total_chunks > 0 else "?"
+            print(
+                f"{t.transfer_id:08X}     {t.profile:<16} {pct:<18} {name:<24} {spec}"
+            )
+            if spec and spec != "?":
+                print(
+                    f"  Resume cmd: acoustic-modem send --file <path> --profile {t.profile or 'ofdm-cable'} "
+                    f"--transfer-id {t.transfer_id:08X} --chunks {spec}"
+                )
+        return 0
+    finally:
+        cp_store.close()
 
 
 def _cmd_web(args: argparse.Namespace) -> int:
@@ -305,7 +815,7 @@ def _cmd_web(args: argparse.Namespace) -> int:
         ssl_kwargs["ssl_keyfile"] = str(key_path)
         print(f"TLS certificate: {cert_path}")
 
-    print(f"Acoustic Modem v2 Web App (inbox: {Path(args.save_dir).resolve()})")
+    print(f"Acoustic Modem Web App (inbox: {Path(args.save_dir).resolve()})")
     print(f"  Local URL : {scheme}://127.0.0.1:{args.port}")
     lan_ip = get_lan_ip()
     if args.host in ("0.0.0.0", "::") and lan_ip:
@@ -428,7 +938,6 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             if line in ("/quit", "/exit"):
                 break
 
-            # Carrier-sense: wait briefly if peer is currently transmitting
             wait_start = time.monotonic()
             while session.is_channel_busy and time.monotonic() - wait_start < 10.0:
                 time.sleep(0.1)
@@ -502,7 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
     profile_choices = sorted(PROFILES)
     parser = argparse.ArgumentParser(
         prog="acoustic-modem",
-        description="Offline laptop-to-laptop text-to-audio acoustic communicator (v2)",
+        description="Offline laptop-to-laptop text & file acoustic communicator (Protocols v3 & v4)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -512,7 +1021,9 @@ def build_parser() -> argparse.ArgumentParser:
     # send
     p_send = sub.add_parser("send", help="Encode and transmit text or a file over speaker")
     p_send.add_argument("text", nargs="?", default=None, help="UTF-8 text to transmit")
-    p_send.add_argument("-f", "--file", default=None, help="Read text or binary file (<= 64 KB)")
+    p_send.add_argument(
+        "-f", "--file", default=None, help="Read text or binary file (<= 64 KB FSK / <= 32 MB OFDM)"
+    )
     p_send.add_argument(
         "--binary",
         action="store_true",
@@ -533,10 +1044,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("-p", "--passphrase", default=None, help="Optional encryption passphrase")
     p_send.add_argument("--device", default=None, help="Output audio device ID or name")
     p_send.add_argument(
+        "--input-device", default=None, help="Input mic device ID or name (used with --arq)"
+    )
+    p_send.add_argument(
         "--amplitude",
         type=float,
         default=0.8,
         help="Peak output amplitude in (0.0, 1.0] (default: 0.8)",
+    )
+    p_send.add_argument(
+        "--arq",
+        action="store_true",
+        help="Enable two-way superframe windowed ARQ (OFDM profiles)",
+    )
+    p_send.add_argument(
+        "--arq-timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for window ACK/NACK in --arq mode",
+    )
+    p_send.add_argument(
+        "--max-bytes",
+        type=int,
+        default=None,
+        help="Override profile maximum transfer size in bytes",
+    )
+    p_send.add_argument(
+        "--transfer-id",
+        default=None,
+        help="Explicit 32-bit hex transfer ID (for manual resume on OFDM)",
+    )
+    p_send.add_argument(
+        "--chunks",
+        default=None,
+        help="Comma-separated chunk ranges to send (e.g. '0,5-12,18' for manual resume)",
+    )
+    p_send.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Skip confirmation prompt when estimated transfer duration > 30 min",
     )
 
     # listen
@@ -550,14 +1097,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_listen.add_argument("-p", "--passphrase", default=None, help="Optional decryption passphrase")
     p_listen.add_argument("--device", default=None, help="Input audio device ID or name")
     p_listen.add_argument(
+        "--output-device", default=None, help="Output speaker device ID or name (used with --arq)"
+    )
+    p_listen.add_argument(
+        "--amplitude",
+        type=float,
+        default=0.8,
+        help="ACK/NACK TX amplitude in --arq mode (default: 0.8)",
+    )
+    p_listen.add_argument(
+        "--arq",
+        action="store_true",
+        help="Enable automatic superframe window ACK/NACK replies (OFDM profiles)",
+    )
+    p_listen.add_argument(
         "--save-dir",
         default="./inbox",
-        help="Directory for messages.jsonl & messages.txt (default: ./inbox)",
+        help="Directory for messages.jsonl, files/, and .transfers/ checkpoints (default: ./inbox)",
     )
     p_listen.add_argument(
         "--no-save",
         action="store_true",
-        help="Disable saving decoded messages to disk",
+        help="Disable saving decoded messages and checkpoints to disk",
     )
     p_listen.add_argument(
         "--threshold",
@@ -569,7 +1130,9 @@ def build_parser() -> argparse.ArgumentParser:
     # encode-wav
     p_ewav = sub.add_parser("encode-wav", help="Encode text or a file into a 16-bit PCM WAV file")
     p_ewav.add_argument("text", nargs="?", default=None, help="UTF-8 text to encode")
-    p_ewav.add_argument("-f", "--file", default=None, help="Read text or binary file (<= 64 KB)")
+    p_ewav.add_argument(
+        "-f", "--file", default=None, help="Read text or binary file (<= 64 KB FSK / <= 32 MB OFDM)"
+    )
     p_ewav.add_argument(
         "--binary",
         action="store_true",
@@ -595,9 +1158,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.8,
         help="Peak output amplitude in (0.0, 1.0] (default: 0.8)",
     )
+    p_ewav.add_argument(
+        "--max-bytes", type=int, default=None, help="Override profile max transfer size in bytes"
+    )
+    p_ewav.add_argument(
+        "--transfer-id", default=None, help="Explicit 32-bit hex transfer ID (OFDM resume)"
+    )
+    p_ewav.add_argument(
+        "--chunks", default=None, help="Comma-separated chunk ranges to encode (e.g. '0,5-12')"
+    )
 
     # decode-wav
-    p_dwav = sub.add_parser("decode-wav", help="Decode a WAV file into text")
+    p_dwav = sub.add_parser("decode-wav", help="Decode a WAV file into text or a binary file")
     p_dwav.add_argument("wav", help="Input WAV file path")
     p_dwav.add_argument(
         "--profile",
@@ -606,17 +1178,43 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Audio profile (default: {DEFAULT_PROFILE})",
     )
     p_dwav.add_argument("-p", "--passphrase", default=None, help="Optional decryption passphrase")
-    p_dwav.add_argument("-o", "--output", default=None, help="Optional output text file path")
+    p_dwav.add_argument("-o", "--output", default=None, help="Optional output file path")
     p_dwav.add_argument(
         "--save-dir",
         default=None,
-        help="Optional inbox directory to append messages.jsonl & messages.txt",
+        help="Optional inbox directory (enables resumable v4 checkpoints and inbox saving)",
     )
     p_dwav.add_argument(
         "--threshold",
         type=float,
         default=0.16,
         help="Chirp sync correlation threshold (default: 0.16)",
+    )
+
+    # transfers (resumable v4 checkpoint manager)
+    p_xfer = sub.add_parser(
+        "transfers", help="Inspect, resume, or prune incomplete Protocol v4 checkpoints"
+    )
+    p_xfer.add_argument(
+        "--save-dir",
+        default="./inbox",
+        help="Inbox directory containing .transfers/checkpoints.db (default: ./inbox)",
+    )
+    p_xfer.add_argument(
+        "--prune",
+        action="store_true",
+        help="Delete stale incomplete transfers older than --older-than-days",
+    )
+    p_xfer.add_argument(
+        "--older-than-days",
+        type=float,
+        default=7.0,
+        help="Age threshold in days for --prune (default: 7.0)",
+    )
+    p_xfer.add_argument(
+        "--delete",
+        default=None,
+        help="Delete a specific transfer checkpoint by hex ID",
     )
 
     # web
@@ -724,6 +1322,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_encode_wav(args)
         if args.command == "decode-wav":
             return _cmd_decode_wav(args)
+        if args.command == "transfers":
+            return _cmd_transfers(args)
         if args.command == "web":
             return _cmd_web(args)
         if args.command == "chat":

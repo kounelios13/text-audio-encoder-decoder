@@ -1,6 +1,6 @@
 # Acoustic Modem — Phase 9 Blueprint (OFDM Large-File Profiles & Protocol v4: 5–10+ MB Transfers)
 
-> **Status:** **Planned** — Architecture & design locked via interactive review; ready for implementation.  
+> **Status:** **Completed** — All 4 milestones (9A–9D) implemented and verified across OFDM PHY, Protocol v4, streaming I/O, superframe ARQ, CLI, Web App, and TUI.  
 > **Prerequisites:** Phases 1–8 complete (`71/71` tests passing).  
 > **Goal of Phase 9:** Add three high-throughput **OFDM** audio profiles (`ofdm-air-robust`, `ofdm-air-fast`, `ofdm-cable`), **Protocol v4** chunked framing with upfront manifest & per-chunk AES-256-GCM encryption, **constant-memory streaming WAV/audio I/O**, **SQLite-backed resumable disk checkpoints**, and **optional two-way superframe windowed ARQ** so users can reliably transfer **5–10+ MB** files (up to **32 MB** default cap on OFDM profiles) while keeping all existing FSK / Protocol v3 profiles 100% backward-compatible.
 

@@ -31,6 +31,9 @@ def test_index_and_profiles(tmp_path):
         "audible-turbo",
         "audible-ultra",
         "ultrasonic",
+        "ofdm-air-robust",
+        "ofdm-air-fast",
+        "ofdm-cable",
     }
     assert data["default"] == "audible-robust"
 

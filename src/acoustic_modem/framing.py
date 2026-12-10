@@ -82,6 +82,12 @@ class ChunkProgress:
     header_errors_corrected: int
     body_errors_corrected: int
     duplicate: bool = False
+    bytes_received: int = 0
+    total_bytes: int = 0
+    throughput_bps: float = 0.0
+    eta_seconds: float | None = None
+    resumed: bool = False
+    filename: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +105,8 @@ class DecodedMessage:
     sender: str | None = None
     sha256: str = ""
     total_chunks: int = 1
+    saved_path: str | None = None
+    size_bytes: int | None = None
 
 
 def _crc32(data: bytes) -> int:

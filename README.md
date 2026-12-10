@@ -2,7 +2,7 @@
 
 An offline laptop-to-laptop text & file communication tool for **Linux** and **Windows 10/11**, engineered for noisy rooms (2–5+ m).
 
-- **v2 (`src/acoustic_modem/`)** — *Phases 1–8 complete (Protocol v3)*: Dual-tone frequency-diversity FSK (audible & ultrasonic profiles), Linear FM chirp sync, unified multi-packet chunking for large text & arbitrary binary files (up to 64 KB) with `--repeat N` redundancy and SHA-256 verification, **interactive two-way half-duplex chat** with compact audio ACK/NACK & selective chunk retries, balanced Reed-Solomon FEC + interleaving, optional AES-256-GCM passphrase encryption, real-time speaker/microphone streaming, inbox & file persistence, full CLI, **rich Textual TUI dashboard** (`acoustic-modem tui`), and a **local-network web app** (FastAPI + WebSocket + Web Audio API with `--https` LAN support).
+- **v2 (`src/acoustic_modem/`)** — *Phases 1–9 complete (Protocols v3 & v4)*: Dual-tone frequency-diversity FSK, parallel multi-tone MFSK (`audible-turbo`, `audible-ultra`), and **high-throughput OFDM** profiles (`ofdm-air-robust`, `ofdm-air-fast`, `ofdm-cable` for **5–10+ MB** files up to **32 MB**), Linear FM chirp sync, Protocol v4 upfront Manifest + per-chunk AES-256-GCM AEAD + smart compression, constant-memory streaming WAV/audio I/O, SQLite WAL resumable disk checkpoints (`acoustic-modem transfers`), optional two-way superframe windowed ARQ (`--arq`), interactive two-way half-duplex chat, rich Textual TUI dashboard (`acoustic-modem tui`), and local-network web app (FastAPI + WebSocket + streaming WAV with `--https` LAN support).
 - **v1 ([main.py](main.py))** — Legacy standalone standard-library WAV encoder/decoder kept as a reference.
 
 ---
@@ -52,8 +52,23 @@ acoustic-modem listen --profile audible-robust --passphrase "shared-secret" --sa
 # Inline text
 acoustic-modem send "Meet at 18:00" --profile audible-robust --passphrase "shared-secret"
 
-# Any text or binary file (up to 64 KB) with optional --repeat N for noisy rooms
-acoustic-modem send --file photo.png --profile audible-robust --repeat 2 --passphrase "shared-secret"
+# Any text or binary file (<= 64 KB on FSK/MFSK, up to 32 MB on OFDM profiles)
+acoustic-modem send --file photo.png --profile audible-turbo --repeat 2 --passphrase "shared-secret"
+
+# Large 5–10+ MB file over AUX cable / loopback / WAV (Protocol v4 OFDM + optional two-way ARQ)
+acoustic-modem send --file archive.zip --profile ofdm-cable --arq --passphrase "shared-secret"
+```
+
+### 3b. Resumable Large-File Checkpoints (`transfers`)
+```bash
+# Inspect incomplete Protocol v4 transfers & copy-pasteable resume commands
+acoustic-modem transfers --save-dir ./inbox
+
+# Manually re-send only missing chunks from a previous transfer
+acoustic-modem send --file archive.zip --profile ofdm-cable --transfer-id A1B2C3D4 --chunks 7-12,45
+
+# Prune stale incomplete checkpoints older than 7 days
+acoustic-modem transfers --save-dir ./inbox --prune --older-than-days 7
 ```
 
 ### 4. Offline WAV Mode (Testing & Phone Playback)
@@ -120,13 +135,16 @@ All profiles run at `48,000 Hz` mono float32 and use **2x dual-tone frequency di
 | `audible-turbo` | 6-band 16-FSK (`mfsk`) | `1.2–6.9 kHz` (96 tones, 3 B/sym) | `26 ms + 14 ms` | `64` (32 B/block) | `382 B` | `~51 B/s` (~3m 15s) | Fast transfers, normal rooms 1–2 m |
 | `audible-ultra` | 12-band 16-FSK (`mfsk`) | `1.0–12.9 kHz` (192 tones, 6 B/sym) | `20 ms + 4 ms` | `24` (12 B/block) | `924 B` | `~206 B/s` (~49 s) | Maximum speed, close/quiet or WAV |
 | `ultrasonic` | Dual-tone 2-FSK | `17.4–18.9 kHz` (2 pairs) | `60 ms + 20 ms` | `64` (32 B/block) | `191 B` | `~1.1 B/s` (~2.5 hr) | Near-inaudible, short range |
+| `ofdm-air-robust` | OFDM QPSK + Viterbi 1/2 | `0.5–11.5 kHz` (`N=4096`, 812 data) | `85.3 ms + 32.0 ms CP` | `32` + inner K=5 | `2,048 B` | `~5.4 kbps` (up to 32 MB) | Large files over air, rooms 1–3 m |
+| `ofdm-air-fast` | OFDM 16-QAM + Viterbi 2/3 | `0.6–15.0 kHz` (`N=4096`, 1078 data) | `85.3 ms + 32.0 ms CP` | `32` + inner K=5 | `4,096 B` | `~18.8 kbps` (up to 32 MB) | Large files over air, close 0.3–1 m |
+| `ofdm-cable` | OFDM 64-QAM | `0.56–20.1 kHz` (`N=1024`, 364 data) | `21.3 ms + 1.33 ms CP` | `16` (8 B/block) | `8,192 B` | `~75+ kbps` (5 MB ~9 min) | 3.5 mm AUX / loopback / offline WAV |
 
 ### Protocol & DSP Stack
-- **Framing & FEC (`framing.py`):** Protocol v3 unified chunked transfers up to **64 KB** (text, binary files, and chat), privacy-preserving inner envelope (payload type + sanitized filename/sender + SHA-256 compressed & encrypted once per transfer), `18 B` RS-protected header (recovers up to 4 corrupted bytes), compact ACK/NACK control frames, balanced Reed-Solomon FEC per chunk, matrix byte interleaving, and `TransferAssembler` deduplication.
-- **Encryption (`crypto.py`):** Optional AES-256-GCM with `scrypt` key derivation (`16 B salt || 12 B nonce || ciphertext + 16 B tag`).
-- **DSP (`dsp.py`):** Causal 4th-order Butterworth bandpass filter, Linear FM sync chirp with gain/phase-invariant Hilbert matched-filter detector, dual-tone FSK demodulator with reverb-tail trimming and ±1 ms clock-drift tracking.
-- **Chat ARQ (`chat.py`):** Hardware-independent `ChatSession` managing half-duplex Stop-and-Wait ARQ, automatic ACKs, selective NACK retries, and self-echo filtering.
-- **Audio & Storage (`audio_io.py`, `storage.py`):** `sounddevice` I/O, WAV fallback, `StreamingReceiver` state machine, and `MessageStore` (`messages.jsonl`, `messages.txt`, `files/`).
+- **Framing & FEC (`framing.py`, `framing_v4.py`, `fec.py`):** Protocol v3 unified chunked transfers up to **64 KB** (FSK/MFSK) and **Protocol v4** chunked transfers up to **32 MB** (OFDM) with 32-bit transfer/chunk IDs, upfront periodic Manifest, smart per-chunk compression, `32 B` RS+CRC16 QPSK-protected headers, vectorized NumPy GF(256) RS fast path, and compact windowed bitmap NACKs.
+- **Encryption (`crypto.py`):** Optional AES-256-GCM with `scrypt` key derivation (whole-stream in v3; per-transfer `SessionCipher` + deterministic chunk nonces & AAD in v4 so wrong passphrases fail immediately on packet 0).
+- **DSP & OFDM PHY (`dsp.py`, `ofdm.py`):** Causal 4th-order Butterworth bandpass filter, Linear FM sync chirp with gain/phase-invariant Hilbert matched-filter detector, dual-tone FSK / parallel MFSK demodulators, and real-baseband OFDM (`irfft`) with antipodal training sync, MRC header diversity, comb-pilot CPE/SFO tracking with windowed-sinc ±100 ppm resampling, and K=5 CSI-weighted soft Viterbi inner FEC for reverberant air links.
+- **Resumable Checkpoints & ARQ (`checkpoints.py`, `file_arq.py`, `chat.py`):** Crash-safe SQLite WAL checkpoint store (`<save_dir>/.transfers/checkpoints.db`) with constant-memory streaming finalization, superframe windowed ARQ (`FileTransferSession` / `FileTransferResponder`), and half-duplex Stop-and-Wait chat (`ChatSession`).
+- **Audio & Storage (`audio_io.py`, `storage.py`):** `sounddevice` I/O, constant-memory streaming WAV/audio TX & RX (`iter_modulate_v4`, `play_audio_stream`, `write_wav_stream`, `decode_wav_stream`), `StreamingReceiver` state machine, and `MessageStore` (`messages.jsonl`, `messages.txt`, `files/`).
 
 ### Running Tests
 
@@ -136,8 +154,8 @@ pytest -v
 
 ### Roadmap & Architecture Docs
 - [docs/adr/README.md](docs/adr/README.md) — Architecture Decision Records (ADRs 0001–0009).
-- [phases.md](phases.md) — Master 8-phase roadmap (Core v2 + Post-v2 expansions).
-- [phase1.md](phase1.md) – [phase8.md](phase8.md) — Detailed blueprints for Phases 1–8.
+- [phases.md](phases.md) — Master 9-phase roadmap (Core v2 + Post-v2 expansions).
+- [phase1.md](phase1.md) – [phase9.md](phase9.md) — Detailed blueprints for Phases 1–9.
 - [testing.md](testing.md) — Single-device, virtual loopback, WAV, and web testing commands.
 
 ---

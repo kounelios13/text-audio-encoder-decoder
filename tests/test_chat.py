@@ -156,3 +156,110 @@ def test_web_chat_websocket_end_to_end(tmp_path):
         assert inc["text"] == "Hello from Bob over WebSocket!"
         assert ack["transfer_id"] == f"{tid:04X}"
         ws.send_json({"type": "stop"})
+
+
+def test_two_node_v4_chat_ofdm_with_auto_ack():
+    profile = get_profile("ofdm-air-fast")
+    alice = ChatSession(profile, sender_name="Alice", passphrase="v4-chat-secret")
+    bob = ChatSession(profile, sender_name="Bob", passphrase="v4-chat-secret")
+
+    tid, _, tx_wave = alice.prepare_send("Hey Bob over Protocol v4 OFDM!")
+    assert not alice.is_delivered(tid)
+
+    bob_events = _deliver_audio(bob, tx_wave)
+    inc = next(e for e in bob_events if e.kind == "incoming")
+    ack_tx = next(e for e in bob_events if e.kind == "tx_audio" and e.tx_reason == "ack")
+    assert inc.sender == "Alice"
+    assert inc.text == "Hey Bob over Protocol v4 OFDM!"
+    assert ack_tx.transfer_id == tid
+
+    alice_events = _deliver_audio(alice, ack_tx.waveform)
+    assert any(e.kind == "ack" and e.transfer_id == tid for e in alice_events)
+    assert alice.is_delivered(tid)
+
+
+def test_two_node_v4_selective_nack_retransmits_missing_chunk():
+    profile = get_profile("ofdm-air-fast")
+    alice = ChatSession(profile, sender_name="Alice")
+    bob = ChatSession(profile, sender_name="Bob")
+
+    # > 4096 incompressible bytes so ofdm-air-fast splits into >= 2 data chunks
+    long_msg = "".join(f"w{i:03d}:{(i * 41) % 97:02d} " for i in range(600))
+    tid, frames, _ = alice.prepare_send(long_msg)
+    # frames = [manifest, data_0, data_1, ...]
+    assert len(frames) >= 3
+
+    # Bob receives manifest + data_0 only (data_1 dropped)
+    partial_wave = np.concatenate(
+        [
+            modulate_frame(frames[0], profile),
+            np.zeros(int(0.04 * profile.sample_rate), dtype=np.float32),
+            modulate_frame(frames[1], profile),
+        ]
+    )
+    bob_partial = _deliver_audio(bob, partial_wave)
+    assert not any(e.kind == "incoming" for e in bob_partial)
+    assert bob.receiver._checkpoints is not None
+    missing = bob.receiver._checkpoints.missing_chunks(tid)
+    assert missing == [1]
+
+    nack_wave = bob.build_nack_waveform(tid, missing)
+    alice_events = _deliver_audio(alice, nack_wave)
+    retry_tx = next(
+        e for e in alice_events if e.kind == "tx_audio" and e.tx_reason == "nack_retry"
+    )
+    assert list(retry_tx.missing_chunks) == [1]
+
+    bob_final = _deliver_audio(bob, retry_tx.waveform)
+    inc = next(e for e in bob_final if e.kind == "incoming")
+    ack_tx = next(e for e in bob_final if e.kind == "tx_audio" and e.tx_reason == "ack")
+    assert inc.text == long_msg
+    assert inc.sender == "Alice"
+
+    _deliver_audio(alice, ack_tx.waveform)
+    assert alice.is_delivered(tid)
+
+
+def test_web_chat_websocket_v4_ofdm_end_to_end(tmp_path):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from acoustic_modem.web import create_app
+
+    client = TestClient(create_app(save_dir=tmp_path / "inbox"))
+    profile = get_profile("ofdm-air-fast")
+    peer = ChatSession(profile, sender_name="Bob", passphrase="ws-v4-chat")
+
+    with client.websocket_connect("/ws/chat") as ws:
+        ws.send_json(
+            {
+                "type": "start",
+                "profile": "ofdm-air-fast",
+                "sender": "Alice",
+                "passphrase": "ws-v4-chat",
+                "sample_rate": 48000,
+                "save": True,
+            }
+        )
+        ready = ws.receive_json()
+        assert ready["type"] == "ready"
+        assert ready["profile"] == "ofdm-air-fast"
+
+        tid, _, peer_wave = peer.prepare_send("Hello from Bob over v4 OFDM WebSocket!")
+        stream = peer_wave.astype("<f4")
+        for i in range(0, len(stream), 2048):
+            ws.send_bytes(stream[i : i + 2048].tobytes())
+        ws.send_json({"type": "flush"})
+
+        got = []
+        for _ in range(20):
+            ev = ws.receive_json()
+            got.append(ev)
+            if ev.get("type") == "tx_audio" and ev.get("reason") == "ack":
+                break
+
+        inc = next(e for e in got if e["type"] == "incoming")
+        ack = next(e for e in got if e["type"] == "tx_audio" and e["reason"] == "ack")
+        assert inc["sender"] == "Bob"
+        assert inc["text"] == "Hello from Bob over v4 OFDM WebSocket!"
+        assert ack["transfer_id"] == f"{tid:04X}"
+        ws.send_json({"type": "stop"})

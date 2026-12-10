@@ -243,6 +243,11 @@ def modulate_frame(
     amplitude: float = 0.8,
 ) -> np.ndarray:
     """Modulate frame bytes into a float32 audio waveform with sync chirp."""
+    if profile.phy == "ofdm":
+        from .ofdm import modulate_ofdm_raw_frame
+
+        return modulate_ofdm_raw_frame(frame_bytes, profile, amplitude=amplitude)
+
     fs = profile.sample_rate
     lead_samples = int(round(profile.lead_silence_s * fs))
     trail_samples = int(round(profile.trail_silence_s * fs))
@@ -313,15 +318,18 @@ def modulate_transfer(
     amplitude: float = 0.8,
     repeat: int = 1,
 ) -> np.ndarray:
-    """Modulate one or more v3 chunks into a waveform with inter-chunk gaps."""
+    """Modulate one or more v3/v4 chunks into a waveform with inter-chunk gaps."""
     if not chunks:
         raise ValueError("chunks must not be empty")
     if repeat < 1:
         raise ValueError("repeat must be >= 1")
 
-    gap = np.zeros(
-        int(round(profile.inter_chunk_silence_s * profile.sample_rate)), dtype=np.float32
+    gap_s = (
+        profile.ofdm.inter_frame_gap_s
+        if profile.phy == "ofdm" and profile.ofdm is not None
+        else profile.inter_chunk_silence_s
     )
+    gap = np.zeros(int(round(gap_s * profile.sample_rate)), dtype=np.float32)
     chunk_waves = [modulate_frame(c, profile, amplitude=amplitude) for c in chunks]
 
     parts: list[np.ndarray] = []
@@ -549,6 +557,46 @@ def decode_audio_buffer(
     sync_threshold: float = 0.16,
 ) -> tuple[DecodedMessage, SyncResult]:
     """End-to-end offline decode of a 1-chunk or multi-chunk audio buffer."""
+    if profile.phy == "ofdm":
+        from .audio_io import StreamingReceiver
+        from .crypto import DecryptionError
+
+        rx = StreamingReceiver(
+            profile=profile,
+            passphrase=passphrase,
+            sync_threshold=sync_threshold,
+        )
+        first_sync: SyncResult | None = None
+        last_err: Exception | None = None
+        step = max(4096, int(round(2.0 * profile.sample_rate)))
+        arr = np.asarray(samples, dtype=np.float32)
+        for start in range(0, len(arr), step):
+            for ev in rx.feed(arr[start : start + step]):
+                if ev.kind == "sync" and ev.sync is not None and first_sync is None:
+                    first_sync = ev.sync
+                elif ev.kind == "message" and ev.message is not None:
+                    return ev.message, (first_sync or ev.sync)
+                elif ev.kind == "error" and ev.error:
+                    if "passphrase" in ev.error.lower() or "decryption" in ev.error.lower():
+                        last_err = DecryptionError(ev.error)
+                    else:
+                        last_err = FramingError(ev.error)
+        for ev in rx.flush():
+            if ev.kind == "sync" and ev.sync is not None and first_sync is None:
+                first_sync = ev.sync
+            elif ev.kind == "message" and ev.message is not None:
+                return ev.message, (first_sync or ev.sync)
+            elif ev.kind == "error" and ev.error:
+                if "passphrase" in ev.error.lower() or "decryption" in ev.error.lower():
+                    last_err = DecryptionError(ev.error)
+                else:
+                    last_err = FramingError(ev.error)
+        if first_sync is None:
+            raise DSPError("Synchronization chirp not detected")
+        if last_err is not None:
+            raise last_err
+        raise DSPError("Incomplete multi-chunk transfer in audio buffer")
+
     filtered = apply_bandpass(samples, profile)
     assembler = TransferAssembler(profile, passphrase=passphrase)
 

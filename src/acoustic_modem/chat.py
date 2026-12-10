@@ -10,11 +10,17 @@ import numpy as np
 from .audio_io import ReceiverEvent, StreamingReceiver
 from .dsp import SyncResult, modulate_frame, modulate_transfer
 from .framing import (
+    PAYLOAD_CHAT,
     ChunkProgress,
     DecodedMessage,
     encode_ack_frame,
     encode_chat_transfer,
     encode_nack_frame,
+)
+from .framing_v4 import (
+    encode_v4_ack,
+    encode_v4_bytes_transfer,
+    encode_v4_nack_bitmap,
 )
 from .profiles import AudioProfile
 
@@ -53,6 +59,8 @@ class _PendingOutgoing:
     transfer_id: int
     text: str
     chunks: list[bytes]
+    data_chunks: list[bytes]
+    manifest_frame: bytes | None = None
     attempt: int = 1
     delivered: bool = False
 
@@ -98,18 +106,36 @@ class ChatSession:
         transfer_id: int | None = None,
     ) -> tuple[int, list[bytes], np.ndarray]:
         """Encode and modulate an outgoing chat message, registering it for ARQ."""
-        tid, chunks = encode_chat_transfer(
-            text=text,
-            sender=self.sender_name,
-            profile=self.profile,
-            passphrase=self.passphrase,
-            transfer_id=transfer_id,
-        )
+        if self.profile.protocol_version == 4:
+            manifest, chunks = encode_v4_bytes_transfer(
+                text.encode("utf-8"),
+                self.profile,
+                payload_type=PAYLOAD_CHAT,
+                filename=self.sender_name,
+                passphrase=self.passphrase,
+                transfer_id=transfer_id,
+            )
+            tid = manifest.transfer_id
+            manifest_frame: bytes | None = chunks[0]
+            data_chunks = [c for c in chunks if c != manifest_frame]
+        else:
+            tid, chunks = encode_chat_transfer(
+                text=text,
+                sender=self.sender_name,
+                profile=self.profile,
+                passphrase=self.passphrase,
+                transfer_id=transfer_id,
+            )
+            manifest_frame = None
+            data_chunks = chunks
+
         self._own_transfer_ids.add(tid)
         self._pending[tid] = _PendingOutgoing(
             transfer_id=tid,
             text=text,
             chunks=chunks,
+            data_chunks=data_chunks,
+            manifest_frame=manifest_frame,
             attempt=1,
         )
         waveform = modulate_transfer(
@@ -131,13 +157,17 @@ class ChatSession:
 
         pending.attempt += 1
         if missing_chunks:
-            selected = [
-                pending.chunks[idx]
+            selected_data = [
+                pending.data_chunks[idx]
                 for idx in sorted(set(missing_chunks))
-                if 0 <= idx < len(pending.chunks)
+                if 0 <= idx < len(pending.data_chunks)
             ]
-            if not selected:
+            if not selected_data:
                 selected = pending.chunks
+            elif pending.manifest_frame is not None:
+                selected = [pending.manifest_frame, *selected_data]
+            else:
+                selected = selected_data
         else:
             selected = pending.chunks
 
@@ -147,8 +177,13 @@ class ChatSession:
 
     def build_ack_waveform(self, transfer_id: int) -> np.ndarray:
         """Build a compact header-only audio ACK waveform."""
+        frame = (
+            encode_v4_ack(transfer_id, final=True)
+            if self.profile.protocol_version == 4
+            else encode_ack_frame(transfer_id)
+        )
         return modulate_frame(
-            encode_ack_frame(transfer_id),
+            frame,
             self.profile,
             amplitude=self.amplitude,
         )
@@ -157,8 +192,21 @@ class ChatSession:
         self, transfer_id: int, missing_chunks: list[int]
     ) -> np.ndarray:
         """Build a selective NACK waveform requesting specific missing chunks."""
+        if self.profile.protocol_version == 4:
+            window_start = min(missing_chunks) if missing_chunks else 0
+            window_end = max(missing_chunks) + 1 if missing_chunks else 1
+            window_len = max(1, window_end - window_start)
+            frame = encode_v4_nack_bitmap(
+                transfer_id,
+                window_start,
+                window_len,
+                missing_chunks,
+                self.profile,
+            )
+        else:
+            frame = encode_nack_frame(transfer_id, missing_chunks, self.profile)
         return modulate_frame(
-            encode_nack_frame(transfer_id, missing_chunks, self.profile),
+            frame,
             self.profile,
             amplitude=self.amplitude,
         )
@@ -289,7 +337,11 @@ class ChatSession:
         for tid, last_ts in list(self._incomplete_last_seen.items()):
             if now - last_ts < stall_timeout_s:
                 continue
-            missing = self.receiver._assembler.missing_chunks(tid)
+            missing = (
+                self.receiver._checkpoints.missing_chunks(tid)
+                if self.profile.protocol_version == 4 and self.receiver._checkpoints is not None
+                else self.receiver._assembler.missing_chunks(tid)
+            )
             if not missing:
                 self._incomplete_last_seen.pop(tid, None)
                 continue

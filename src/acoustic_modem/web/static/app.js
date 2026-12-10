@@ -16,6 +16,7 @@
   const listenPassphrase = document.getElementById("listen-passphrase");
   const sendPassphrase = document.getElementById("send-passphrase");
   const listenSave = document.getElementById("listen-save");
+  const listenArq = document.getElementById("listen-arq");
   const btnListen = document.getElementById("btn-listen");
   const listenState = document.getElementById("listen-state");
   const micDbfs = document.getElementById("mic-dbfs");
@@ -26,6 +27,8 @@
   const listenLog = document.getElementById("listen-log");
   const inboxList = document.getElementById("inbox-list");
   const btnRefreshInbox = document.getElementById("btn-refresh-inbox");
+  const transfersList = document.getElementById("transfers-list");
+  const btnRefreshTransfers = document.getElementById("btn-refresh-transfers");
   const wavUploadInput = document.getElementById("wav-upload-input");
   const wavUploadStatus = document.getElementById("wav-upload-status");
 
@@ -135,6 +138,13 @@
   // --- Load profiles & inbox ---
   const profileMeta = new Map();
 
+  function formatSize(n) {
+    if (!Number.isFinite(n) || n < 0) return "0 B";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
   async function loadProfiles() {
     const res = await fetch("/api/profiles");
     const data = await res.json();
@@ -146,10 +156,13 @@
         profileMeta.set(p.name, p);
         const opt = document.createElement("option");
         opt.value = p.name;
-        const speedLabel = p.throughput_bps
-          ? `~${p.throughput_bps >= 10 ? Math.round(p.throughput_bps) : p.throughput_bps} B/s`
-          : `${p.symbol_duration_ms}ms`;
-        opt.textContent = `${p.name} (${p.modulation}, ${speedLabel})`;
+        const tier = p.phy === "ofdm" ? "OFDM" : (p.modulation === "mfsk" ? "MFSK" : "FSK");
+        const speedLabel = p.phy === "ofdm" && p.estimated_kbps
+          ? `~${p.estimated_kbps} kbps, max ${formatSize(p.max_transfer_bytes)}`
+          : (p.throughput_bps
+            ? `~${p.throughput_bps >= 10 ? Math.round(p.throughput_bps) : p.throughput_bps} B/s`
+            : `${p.symbol_duration_ms}ms`);
+        opt.textContent = `[${tier}] ${p.name} (${p.modulation}, ${speedLabel})`;
         if (p.name === data.default) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -216,6 +229,50 @@
 
   btnRefreshInbox.addEventListener("click", refreshInbox);
 
+  async function refreshTransfers() {
+    if (!transfersList) return;
+    try {
+      const res = await fetch("/api/transfers");
+      const data = await res.json();
+      const items = data.transfers || [];
+      if (items.length === 0) {
+        transfersList.innerHTML = '<p class="muted">No incomplete resumable transfers.</p>';
+        return;
+      }
+      transfersList.innerHTML = "";
+      for (const t of items) {
+        const div = document.createElement("div");
+        div.className = "msg-item";
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        meta.textContent = `tid=0x${t.transfer_id} · ${t.profile || "ofdm"} · ${t.received_chunks}/${t.total_chunks} (${t.percent_complete}%)`;
+        div.appendChild(meta);
+
+        const row = document.createElement("div");
+        row.className = "msg-file-row";
+        const info = document.createElement("span");
+        info.textContent = `${t.filename || "(awaiting manifest)"} (${formatSize(t.file_size)}) · missing: ${t.missing_spec || "none"}`;
+        row.appendChild(info);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-secondary btn-sm";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async () => {
+          await fetch(`/api/transfers/${encodeURIComponent(t.transfer_id)}`, { method: "DELETE" });
+          refreshTransfers();
+        });
+        row.appendChild(delBtn);
+        div.appendChild(row);
+        transfersList.appendChild(div);
+      }
+    } catch (_) {}
+  }
+
+  if (btnRefreshTransfers) {
+    btnRefreshTransfers.addEventListener("click", refreshTransfers);
+  }
+
   // --- Listen via Browser Mic + WebSocket ---
   async function startListening() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -263,6 +320,7 @@
           passphrase: listenPassphrase.value || null,
           sample_rate: audioCtx.sampleRate,
           save: listenSave.checked,
+          arq: Boolean(listenArq && listenArq.checked),
           warmup_s: 0.25,
         })
       );
@@ -314,21 +372,34 @@
           `Header OK:${cinfo} ${msg.body_len} B (enc=${msg.encrypted ? "yes" : "no"}, fec=${msg.header_fec})`,
           "warn"
         );
+      } else if (msg.type === "manifest") {
+        appendLog(
+          `Manifest: tid=0x${msg.transfer_id} ${msg.filename || "text"} (${formatSize(msg.file_size)}, ${msg.total_chunks} chunks)`,
+          "ok"
+        );
+        refreshTransfers();
       } else if (msg.type === "chunk") {
         chunkProgressWrap.classList.remove("hidden");
-        const pct = Math.round((msg.received / msg.total) * 100);
-        chunkProgressLabel.textContent = `${msg.received} / ${msg.total} chunks (0x${msg.transfer_id})`;
+        const pct = Math.round((msg.received / Math.max(1, msg.total)) * 100);
+        const speedInfo = msg.kbps > 0 ? ` · ${msg.kbps} KB/s` : "";
+        const etaInfo = msg.eta_s != null ? ` · ETA ${formatEta(msg.eta_s)}` : "";
+        const resInfo = msg.resumed ? " [resumed]" : "";
+        chunkProgressLabel.textContent = `${msg.received} / ${msg.total} chunks (0x${msg.transfer_id})${speedInfo}${etaInfo}${resInfo}`;
         chunkProgressFill.style.width = `${pct}%`;
         appendLog(
-          `Chunk ${msg.received}/${msg.total} (idx=${msg.chunk_index}, fec=${msg.body_fec} B${msg.duplicate ? ", dup" : ""})`,
+          `Chunk ${msg.received}/${msg.total} (idx=${msg.chunk_index}, fec=${msg.body_fec} B${msg.duplicate ? ", dup" : ""}${speedInfo})`,
           "warn"
         );
+      } else if (msg.type === "tx_audio") {
+        appendLog(`ARQ TX: sending ${msg.reason} (${msg.duration_s}s)...`, "ok");
+        playChatWavBase64(msg.wav_b64, msg.delay_ms || 0);
       } else if (msg.type === "message") {
         setPill(listenState, "LISTENING", "pill-live");
         chunkProgressWrap.classList.add("hidden");
         chunkProgressFill.style.width = "0%";
         appendLog(`Decoded ${msg.record.payload_type || "message"}: ${msg.record.text.slice(0, 60)}`, "ok");
         refreshInbox();
+        refreshTransfers();
       } else if (msg.type === "error") {
         setPill(listenState, "LISTENING", "pill-live");
         appendLog(`Error: ${msg.message}`, "err");
@@ -429,14 +500,15 @@
       ? selectedFile.size
       : new TextEncoder().encode(sendText.value).length;
     const meta = profileMeta.get(sendProfile.value);
+    const activeMax = (meta && meta.max_transfer_bytes) ? meta.max_transfer_bytes : maxTransferBytes;
     const repeat = parseInt(sendRepeat.value, 10) || 1;
     let etaSuffix = "";
     if (bytes > 0 && meta && meta.throughput_bps > 0) {
       const estSec = ((bytes + 44) / meta.throughput_bps) * repeat;
-      etaSuffix = ` · ETA ${formatEta(estSec)}`;
+      etaSuffix = ` · ETA ${formatEta(estSec)}${estSec > 1800 ? " (>30m!)" : ""}`;
     }
-    byteCounter.textContent = `${bytes} / ${maxTransferBytes} B${etaSuffix}`;
-    byteCounter.className = bytes > maxTransferBytes ? "pill pill-err" : "pill pill-idle";
+    byteCounter.textContent = `${formatSize(bytes)} / ${formatSize(activeMax)}${etaSuffix}`;
+    byteCounter.className = bytes > activeMax ? "pill pill-err" : "pill pill-idle";
   }
 
   sendText.addEventListener("input", updateByteCounter);
@@ -753,4 +825,5 @@
   loadProfiles();
   loadAudioDevices(false);
   refreshInbox();
+  refreshTransfers();
 })();

@@ -57,6 +57,10 @@
             <input id="listen-save" type="checkbox" checked />
             Auto-save to inbox
           </label>
+          <label class="checkbox-inline" title="Send OFDM superframe ACK/NACK audio replies">
+            <input id="listen-arq" type="checkbox" />
+            OFDM ARQ Replies
+          </label>
         </div>
 
         <div class="meter-wrap">
@@ -89,6 +93,18 @@
             <input id="wav-upload-input" type="file" accept=".wav,audio/wav" hidden />
           </label>
           <span id="wav-upload-status" class="muted">Upload a recorded .wav file to decode offline.</span>
+        </div>
+      </div>
+
+      <div class="card" id="transfers-card">
+        <div class="card-header">
+          <h2>Resumable Transfers (Protocol v4)</h2>
+          <div class="actions">
+            <button id="btn-refresh-transfers" class="btn btn-secondary btn-sm">Refresh</button>
+          </div>
+        </div>
+        <div id="transfers-list" class="inbox-list">
+          <p class="muted">No incomplete resumable transfers.</p>
         </div>
       </div>
 
@@ -153,12 +169,12 @@
 
         <label class="full-width">
           Message Text
-          <textarea id="send-text" rows="5" placeholder="Type your message here or attach any file (up to 64 KB) below..."></textarea>
+          <textarea id="send-text" rows="5" placeholder="Type your message here or attach a file (up to 64 KB on FSK, up to 32 MB on OFDM profiles)..."></textarea>
         </label>
 
         <div class="send-toolbar">
-          <label class="btn btn-secondary file-btn">
-            Attach File (Any, &le; 64 KB)
+          <label class="btn btn-secondary file-btn" id="send-file-btn-label">
+            Attach File (Any)
             <input id="send-file-input" type="file" hidden />
           </label>
           <div class="actions">
