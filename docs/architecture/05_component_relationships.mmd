@@ -1,0 +1,421 @@
+```mermaid
+classDiagram
+    %% ===============================
+    %% COMPONENT CLASS RELATIONSHIPS
+    %% ===============================
+    
+    %% Core Data Classes
+    class AudioProfile {
+        +name: str
+        +sample_rate: int
+        +modulation: ModulationType
+        +frequencies: tuple[tuple[float],...]
+        +bandpass_hz: tuple[float,float]
+        +chirp_hz: tuple[float,float]
+        +chirp_duration_s: float
+        +chirp_guard_s: float
+        +symbol_duration_s: float
+        +guard_duration_s: float
+        +fade_duration_s: float
+        +rs_body_nsym: int
+        +interleave_depth: int
+        +chunk_size: int|None
+        +phy: PhyType
+        +protocol_version: int
+        +max_transfer_bytes: int
+        +chunk_payload_bytes: int
+        +ofdm: OfdmParams|None
+        +estimate_transfer_duration_s(bytes, repeat): float
+        +symbols_for_bytes(bytes): int
+        +effective_chunk_size: int
+    }
+    
+    class OfdmParams {
+        +fft_size: int
+        +cp_samples: int
+        +active_bin_range: tuple[int,int]
+        +pilot_stride: int
+        +training_symbols: int
+        +cfr_clip_sigma: float
+        +superframe_chunks: int
+        +inter_frame_gap_s: float
+        +window_taper_samples: int
+        +pilot_smooth_alpha: float
+        +conv_code_rate: ConvCodeRate
+        +symbol_samples: int
+        +active_bins: tuple[int,...]
+        +pilot_bins: tuple[int,...]
+        +data_bins: tuple[int,...]
+        +coded_bit_count(info_bits): int
+    }
+    
+    class FrameHeader {
+        +version: int
+        +flags: int
+        +transfer_id: int
+        +chunk_index: int
+        +total_chunks: int
+        +body_len: int
+        +header_errors_corrected: int
+        +is_encrypted: bool
+        +is_compressed: bool
+        +is_ack: bool
+        +is_nack: bool
+    }
+    
+    class PacketHeaderV4 {
+        +version: int
+        +packet_type: int
+        +flags: int
+        +transfer_id: int
+        +seq_index: int
+        +total_chunks: int
+        +body_len: int
+        +header_errors_corrected: int
+        +chunk_index: int
+        +is_encrypted: bool
+        +is_compressed: bool
+        +is_final: bool
+        +is_manifest: bool
+        +is_data: bool
+        +is_ack: bool
+        +is_nack: bool
+        +is_burst_end: bool
+    }
+    
+    class TransferManifest {
+        +transfer_id: int
+        +payload_type: int
+        +compression_mode: int
+        +file_size: int
+        +raw_chunk_size: int
+        +total_chunks: int
+        +file_sha256: str
+        +filename: str|None
+        +encrypted: bool
+        +salt: bytes
+        +manifest_nonce: bytes
+        +flags: int
+    }
+    
+    class DecodedMessage {
+        +text: str
+        +encrypted: bool
+        +compressed: bool
+        +header_errors_corrected: int
+        +body_errors_corrected: int
+        +payload_type: str
+        +data: bytes
+        +filename: str|None
+        +sender: str|None
+        +sha256: str
+        +total_chunks: int
+        +saved_path: str|None
+        +size_bytes: int|None
+    }
+    
+    class SyncResult {
+        +chirp_start_sample: int
+        +data_start_sample: int
+        +correlation_score: float
+        +snr_db: float
+    }
+    
+    class ChunkProgress {
+        +transfer_id: int
+        +chunk_index: int
+        +total_chunks: int
+        +received_count: int
+        +header_errors_corrected: int
+        +body_errors_corrected: int
+        +duplicate: bool
+        +bytes_received: int
+        +total_bytes: int
+        +throughput_bps: float
+        +eta_seconds: float|None
+        +resumed: bool
+        +filename: str|None
+    }
+    
+    %% Audio I/O Classes
+    class AudioDevice {
+        +index: int
+        +name: str
+        +max_input_channels: int
+        +max_output_channels: int
+        +default_sample_rate: float
+        +is_default_input: bool
+        +is_default_output: bool
+    }
+    
+    class ReceiverEvent {
+        +kind: EventKind
+        +sync: SyncResult|None
+        +header: FrameHeader|PacketHeaderV4|None
+        +manifest: TransferManifest|None
+        +chunk: ChunkProgress|None
+        +message: DecodedMessage|None
+        +missing_chunks: tuple[int,...]
+        +error: str|None
+    }
+    
+    %% StreamingReceiver - Core State Machine
+    class StreamingReceiver {
+        +profile: AudioProfile
+        +passphrase: str|None
+        +sync_threshold: float
+        +min_snr_db: float
+        +state: "LISTENING"|"HEADER_WAIT"|"BODY_WAIT"
+        +last_rms_dbfs: float
+        +checkpoint_store: CheckpointStore|None
+        +_buf: np.ndarray
+        +_sos: np.ndarray
+        +_zi: np.ndarray
+        +feed(chunk): list[ReceiverEvent]
+        +flush(): list[ReceiverEvent]
+        +_feed_ofdm_step(events): bool
+        +_reset_to_listening(advance): None
+        +_build_v4_chunk_progress(...): ChunkProgress
+        +_mark_v4_completed(tid): None
+        +_get_or_restore_v4_cipher(tid): SessionCipher|None
+    }
+    
+    %% TransferAssembler (v3)
+    class TransferAssembler {
+        +profile: AudioProfile
+        +passphrase: str|None
+        +_active: OrderedDict[int, _TransferState]
+        +_completed: OrderedDict[int, None]
+        +add_chunk(header, data, body_errors): tuple[ChunkProgress, DecodedMessage|None]
+        +missing_chunks(tid): list[int]
+    }
+    
+    class _TransferState {
+        +flags: int
+        +total_chunks: int
+        +chunks: dict[int, bytes]
+        +header_errors: int
+        +body_errors: int
+    }
+    
+    %% CheckpointStore (v4)
+    class CheckpointStore {
+        +db_path: Path
+        +_conn: sqlite3.Connection
+        +_lock: threading.RLock
+        +record_manifest(manifest, profile, header_errors, body_errors): bool
+        +record_chunk(tid, idx, total, flags, data, is_encrypted_raw, profile, hdr_err, body_err): tuple[bool, int]
+        +decrypt_pending_chunks(tid, cipher): int
+        +get_transfer(tid): TransferCheckpoint|None
+        +list_transfers(): list[TransferCheckpoint]
+        +missing_in_range(tid, start, end): list[int]
+        +missing_chunks(tid): list[int]
+        +missing_chunks_spec(tid): str
+        +is_complete(tid): bool
+        +delete_transfer(tid): bool
+        +prune_stale(older_than_days): int
+        +finalize_transfer(tid, output_dir): FinalizedTransfer
+        +close(): None
+    }
+    
+    class TransferCheckpoint {
+        +transfer_id: int
+        +profile: str
+        +payload_type: int
+        +filename: str|None
+        +file_size: int
+        +raw_chunk_size: int
+        +total_chunks: int
+        +received_chunks: int
+        +pending_encrypted_chunks: int
+        +file_sha256: str
+        +flags: int
+        +compression_mode: int
+        +salt: bytes
+        +manifest_nonce: bytes
+        +manifest_received: bool
+        +created_utc: str
+        +updated_utc: str
+        +header_errors: int
+        +body_errors: int
+        +percent_complete: float
+    }
+    
+    class FinalizedTransfer {
+        +transfer_id: int
+        +message: DecodedMessage
+        +saved_path: Path|None
+        +size_bytes: int
+    }
+    
+    %% SessionCipher (Crypto)
+    class SessionCipher {
+        +salt: bytes
+        +_aesgcm: AESGCM
+        +create(passphrase, salt): SessionCipher
+        +from_salt(passphrase, salt): SessionCipher
+        +encrypt_manifest(plain, tid, nonce): tuple[bytes, bytes]
+        +decrypt_manifest(ct, tid, nonce): bytes
+        +encrypt_chunk(plain, tid, idx, flags): bytes
+        +decrypt_chunk(ct, tid, idx, flags): bytes
+    }
+    
+    %% ARQ Classes
+    class FileTransferResponder {
+        +profile: AudioProfile
+        +amplitude: float
+        +window_size: int
+        +receiver: StreamingReceiver
+        +_completed: OrderedDict[int, int]
+        +feed_audio(chunk): list[ArqEvent]
+        +flush(): list[ArqEvent]
+        +_build_ack_wave(tid, w_start, total, final): np.ndarray
+        +_build_nack_wave(tid, w_start, w_len, missing, total): np.ndarray
+        +_handle_events(rx_events): list[ArqEvent]
+    }
+    
+    class FileTransferSession {
+        +file_path: Path
+        +profile: AudioProfile
+        +amplitude: float
+        +window_size: int
+        +max_window_retries: int
+        +manifest: TransferManifest
+        +manifest_frame: bytes
+        +cipher: SessionCipher|None
+        +_rx: StreamingReceiver
+        +transfer_id: int
+        +total_chunks: int
+        +iter_burst_waveforms(...): Iterator[tuple[int, np.ndarray]]
+        +decode_feedback_events(audio): list[ArqEvent]
+        +run_arq_transfer(tx_burst, rx_feedback, on_status): ArqTransferResult
+    }
+    
+    class ArqEvent {
+        +kind: ArqEventKind
+        +transfer_id: int|None
+        +window_start: int
+        +is_final: bool
+        +missing_chunks: tuple[int,...]
+        +waveform: np.ndarray|None
+        +tx_reason: str|None
+        +manifest: TransferManifest|None
+        +chunk: ChunkProgress|None
+        +message: DecodedMessage|None
+        +sync: SyncResult|None
+        +error: str|None
+    }
+    
+    class ArqTransferResult {
+        +delivered: bool
+        +transfer_id: int
+        +total_chunks: int
+        +file_size: int
+        +retransmitted_chunks: int
+        +windows_acked: int
+        +final_ack_received: bool
+    }
+    
+    %% Chat Session
+    class ChatSession {
+        +profile: AudioProfile
+        +sender_name: str
+        +passphrase: str|None
+        +amplitude: float
+        +max_retries: int
+        +receiver: StreamingReceiver
+        +_own_transfer_ids: set[int]
+        +_pending: dict[int, _PendingOutgoing]
+        +_incomplete_last_seen: dict[int, float]
+        +is_channel_busy: bool
+        +last_rms_dbfs: float
+        +prepare_send(text, tid): tuple[int, list[bytes], np.ndarray]
+        +build_retry_waveform(tid, missing): np.ndarray|None
+        +build_ack_waveform(tid): np.ndarray
+        +build_nack_waveform(tid, missing): np.ndarray
+        +is_delivered(tid): bool
+        +feed_audio(chunk): list[ChatEvent]
+        +flush(): list[ChatEvent]
+        +check_stalled_transfers(timeout): list[ChatEvent]
+        +_handle_receiver_events(rx_events): list[ChatEvent]
+    }
+    
+    class _PendingOutgoing {
+        +transfer_id: int
+        +text: str
+        +chunks: list[bytes]
+        +data_chunks: list[bytes]
+        +manifest_frame: bytes|None
+        +attempt: int
+        +delivered: bool
+    }
+    
+    class ChatEvent {
+        +kind: ChatEventKind
+        +transfer_id: int|None
+        +sender: str|None
+        +text: str|None
+        +status: str|None
+        +attempt: int
+        +message: DecodedMessage|None
+        +sync: SyncResult|None
+        +chunk: ChunkProgress|None
+        +missing_chunks: tuple[int,...]
+        +waveform: np.ndarray|None
+        +tx_reason: str|None
+        +error: str|None
+    }
+    
+    %% Relationships
+    AudioProfile <|-- OfdmParams : has
+    StreamingReceiver --> AudioProfile : uses
+    StreamingReceiver --> FrameHeader : produces
+    StreamingReceiver --> PacketHeaderV4 : produces
+    StreamingReceiver --> TransferManifest : produces
+    StreamingReceiver --> DecodedMessage : produces
+    StreamingReceiver --> SyncResult : produces
+    StreamingReceiver --> ChunkProgress : produces
+    StreamingReceiver --> CheckpointStore : uses
+    StreamingReceiver --> TransferAssembler : uses (v3)
+    StreamingReceiver --> SessionCipher : uses (v4)
+    StreamingReceiver --> OfdmFrameState : uses (v4)
+    
+    TransferAssembler --> _TransferState : contains
+    TransferAssembler --> FrameHeader : processes
+    TransferAssembler --> DecodedMessage : produces
+    TransferAssembler --> ChunkProgress : produces
+    
+    CheckpointStore --> TransferCheckpoint : produces
+    CheckpointStore --> FinalizedTransfer : produces
+    CheckpointStore --> TransferManifest : stores
+    CheckpointStore --> SessionCipher : uses for decrypt
+    
+    FileTransferResponder --> StreamingReceiver : wraps
+    FileTransferResponder --> CheckpointStore : uses
+    FileTransferResponder --> AudioProfile : uses
+    FileTransferResponder --> ArqEvent : produces
+    FileTransferResponder --> TransferManifest : processes
+    FileTransferResponder --> ChunkProgress : processes
+    FileTransferResponder --> DecodedMessage : processes
+    FileTransferResponder --> SyncResult : processes
+    FileTransferResponder --> PacketHeaderV4 : processes
+    
+    FileTransferSession --> StreamingReceiver : uses for feedback
+    FileTransferSession --> TransferManifest : uses
+    FileTransferSession --> SessionCipher : uses
+    FileTransferSession --> AudioProfile : uses
+    FileTransferSession --> ArqEvent : processes
+    FileTransferSession --> ArqTransferResult : produces
+    
+    ChatSession --> StreamingReceiver : wraps
+    ChatSession --> AudioProfile : uses
+    ChatSession --> ChatEvent : produces
+    ChatSession --> DecodedMessage : processes
+    ChatSession --> SyncResult : processes
+    ChatSession --> ChunkProgress : processes
+    ChatSession --> _PendingOutgoing : manages
+    
+    OfdmFrameState --> OfdmParams : uses
+    
+    SessionCipher --> AudioProfile : independent (uses passphrase)
+```

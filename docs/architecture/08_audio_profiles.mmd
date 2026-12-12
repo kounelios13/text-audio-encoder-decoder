@@ -1,0 +1,69 @@
+```mermaid
+flowchart TB
+    %% ===============================
+    %% AUDIO PROFILES OVERVIEW
+    %% ===============================
+    
+    subgraph FSK_MFSK["FSK / MFSK Profiles (Protocol v3)\nphy='fsk', protocol_version=3, max_transfer=64 KB"]
+        direction TB
+        
+        AR["audible-robust (DEFAULT)\nDual-tone 4-FSK\n• 4 symbol pairs × 2 tones = 8 tones\n• 1150/2250, 1400/2500, 1650/2750, 1900/3000 Hz\n• 1100 Hz freq diversity split\n• Band: 1.0–3.2 kHz | Chirp: 1.1–3.1 kHz\n• Symbol: 60 ms + 20 ms guard\n• RS(255,191) nsym=64 | Interleave: 8\n• Chunk: 191 B | Rate: ~2.2 B/s\n• Best: Noisy rooms, 2–5+ m"]
+        
+        AF["audible-fast\nDual-tone 4-FSK\n• 4 symbol pairs × 2 tones\n• 1500/3000, 1850/3350, 2200/3700, 2550/4050 Hz\n• Band: 1.3–4.7 kHz | Chirp: 1.4–4.6 kHz\n• Symbol: 30 ms + 10 ms guard\n• RS(255,223) nsym=32 | Interleave: 4\n• Chunk: 191 B | Rate: ~4.9 B/s\n• Best: Quiet / close range (legacy 4-FSK)"]
+        
+        AT["audible-turbo\n6-band 16-FSK (MFSK)\n• 6 sub-bands × 16 tones = 96 tones\n• 3 B/symbol | 60 Hz orthogonal grid (1200–6900 Hz)\n• Band: 1.0–7.2 kHz | Chirp: 1.2–6.8 kHz\n• Symbol: 26 ms + 14 ms guard\n• RS(255,191) nsym=64 | Interleave: 8\n• Chunk: 382 B (2 codewords) | Rate: ~51 B/s\n• Best: Fast transfers, normal rooms 1–2 m"]
+        
+        AU["audible-ultra\n12-band 16-FSK (MFSK)\n• 12 sub-bands × 16 tones = 192 tones\n• 6 B/symbol | 62.5 Hz grid (1000–12937.5 Hz)\n• Band: 0.8–13.8 kHz | Chirp: 1.0–13.0 kHz\n• Symbol: 20 ms + 4 ms guard\n• RS(255,231) nsym=24 | Interleave: 8\n• Chunk: 924 B (4 codewords) | Rate: ~206 B/s\n• Best: Maximum speed, close/quiet or WAV"]
+        
+        US["ultrasonic\nDual-tone 2-FSK\n• 2 symbol pairs × 2 tones = 4 tones\n• 17400/18400, 17900/18900 Hz\n• Band: 17–19.5 kHz | Chirp: 17.2–19.3 kHz\n• Symbol: 60 ms + 20 ms guard\n• RS(255,191) nsym=64 | Interleave: 8\n• Chunk: 191 B | Rate: ~1.1 B/s\n• Best: Near-inaudible, short range"]
+    end
+    
+    subgraph OFDM_PROFILES["OFDM Profiles (Protocol v4)\nphy='ofdm', protocol_version=4, max_transfer=32 MB"]
+        direction TB
+        
+        OAR["ofdm-air-robust\nOFDM QPSK + Viterbi 1/2\n• FFT: 4096 | CP: 1536 (32.0 ms)\n• Active bins: 44–972 (929 bins)\n• Pilot stride: 8 | 116 pilots | 813 data\n• Training: 2 sym | Symbol: 85.3 ms\n• Band: 0.4–12.0 kHz | Chirp: 0.55–11.4 kHz\n• RS body nsym=32 | Interleave: 16\n• Chunk: 2048 B | Rate: ~5.4 kbps\n• Conv code K=5 rate 1/2 + bit interleave\n• Best: Large files over air, rooms 1–3 m"]
+        
+        OAF["ofdm-air-fast\nOFDM 16-QAM + Viterbi 2/3\n• FFT: 4096 | CP: 1536 (32.0 ms)\n• Active bins: 52–1284 (1233 bins)\n• Pilot stride: 8 | 154 pilots | 1079 data\n• Training: 2 sym | Symbol: 85.3 ms\n• Band: 0.5–15.6 kHz | Chirp: 0.65–14.8 kHz\n• RS body nsym=32 | Interleave: 12\n• Chunk: 4096 B | Rate: ~18.8 kbps\n• Conv code K=5 rate 2/3 + bit interleave\n• Best: Large files over air, close 0.3–1 m"]
+        
+        OC["ofdm-cable\nOFDM 64-QAM (no inner code)\n• FFT: 1024 | CP: 64 (1.33 ms)\n• Active bins: 12–428 (417 bins)\n• Pilot stride: 8 | 53 pilots | 364 data\n• Training: 2 sym | Symbol: 21.3 ms\n• Band: 0.35–21.5 kHz | Chirp: 0.6–19.8 kHz\n• RS body nsym=16 | Interleave: 32\n• Chunk: 8192 B | Rate: ~72+ kbps\n• Pilot smoothing α=0.35 for SFO tracking\n• Best: AUX cable / loopback / offline WAV"]
+    end
+    
+    subgraph COMMON["Common Parameters (All Profiles)"]
+        SR["Sample Rate: 48,000 Hz (mono float32)"]
+        LEAD["Lead Silence: 0.005–0.10 s (profile dependent)"]
+        TRAIL["Trail Silence: 0.005–0.10 s"]
+        FADE["Fade Envelope: 1–5 ms (raised-cosine)"]
+        BANDEPASS["Causal 4th-order Butterworth Bandpass\nState preserved across chunks (SOS zi)"]
+        CHIRP_SYNC["Linear FM Up-Chirp Sync\n• Hilbert matched-filter detection\n• Gain/phase/AGC invariant\n• SNR estimation via median floor"]
+        FEC_RS["Reed-Solomon (ReedSolomon codec)\n• Balanced codewords for burst tolerance\n• Matrix interleaving (depth per profile)"]
+        CRYPTO["Optional AES-256-GCM + scrypt KDF\n• v3: whole-stream encrypt\n• v4: per-transfer SessionCipher\n• Deterministic nonce per chunk (v4)"]
+    end
+    
+    %% Connections
+    FSK_MFSK --> COMMON
+    OFDM_PROFILES --> COMMON
+    
+    %% Profile selection guide
+    subgraph SELECTION["Profile Selection Guide"]
+        RANGE["Range & Noise\n←────────────────────────────────────────────────────────────────────→"]
+        ROBUST["Robust (low rate)\naudible-robust\nultrasonic\nofdm-air-robust"]
+        BALANCED["Balanced\naudible-fast\nofdm-air-fast"]
+        SPEED["Speed (high rate)\naudible-turbo\naudible-ultra\nofdm-cable"]
+        
+        RANGE --> ROBUST
+        RANGE --> BALANCED
+        RANGE --> SPEED
+    end
+    
+    classDef fsk fill:#e3f2fd,stroke:#1565c0;
+    classDef mfsk fill:#bbdefb,stroke:#1565c0;
+    classDef ofdm fill:#fff3e0,stroke:#ef6c00;
+    classDef common fill:#f3e5f5,stroke:#7b1fa2;
+    classDef guide fill:#e8f5e9,stroke:#2e7d32;
+    
+    class AR,AF,US fsk;
+    class AT,AU mfsk;
+    class OAR,OAF,OC ofdm;
+    class SR,LEAD,TRAIL,FADE,BANDEPASS,CHIRP_SYNC,FEC_RS,CRYPTO common;
+    class RANGE,ROBUST,BALANCED,SPEED guide;
+```

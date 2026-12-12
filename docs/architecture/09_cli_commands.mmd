@@ -1,0 +1,153 @@
+```mermaid
+flowchart TB
+    %% ===============================
+    %% CLI COMMAND STRUCTURE & FLOW
+    %% ===============================
+    
+    subgraph ENTRY["Entry Point"]
+        MAIN["acoustic-modem\n(cli.py:main())"]
+        PARSER["build_parser()\nargparse with subcommands"]
+    end
+    
+    subgraph COMMANDS["Subcommands"]
+        direction TB
+        
+        DEVICES["devices\n• List audio I/O devices\n• _cmd_devices()"]
+        
+        SEND["send\n• Transmit text/file over speaker\n• _cmd_send()"]
+        LISTEN["listen\n• Continuous microphone RX\n• _cmd_listen()"]
+        
+        ENC_WAV["encode-wav\n• Encode to WAV file\n• _cmd_encode_wav()"]
+        DEC_WAV["decode-wav\n• Decode WAV to text/file\n• _cmd_decode_wav()"]
+        
+        TRANSFERS["transfers\n• Checkpoint manager\n• _cmd_transfers()"]
+        
+        WEB["web\n• FastAPI WebSocket server\n• _cmd_web()"]
+        
+        CHAT["chat\n• Half-duplex interactive chat\n• _cmd_chat()"]
+        
+        TUI["tui\n• Textual dashboard\n• _cmd_tui()"]
+    end
+    
+    subgraph SEND_FLOW["Send Path (_cmd_send)"]
+        direction TB
+        SEND_PROF["get_profile(args.profile)"]
+        SEND_AMP["_validate_amplitude(args.amplitude)"]
+        
+        SEND_BRANCH{"profile.phy == 'ofdm'?"}
+        
+        SEND_OFDM_ARQ["_send_ofdm_arq()\n• FileTransferSession\n• ARQ loop with TX/RX\n• Windowed bitmap NACK"]
+        SEND_OFDM_STREAM["Streaming TX (no ARQ)\n• prepare_v4_file_transfer()\n• iter_encode_v4_file()\n• iter_modulate_v4()\n• play_audio_stream()"]
+        SEND_OFDM_TEXT["Inline text on OFDM\n• encode_v4_bytes_transfer()\n• play_audio_stream()"]
+        
+        SEND_V3["Legacy FSK/MFSK (Protocol v3)\n• _build_transfer_chunks()\n  - encode_file_transfer() or\n  - encode_text_transfer()\n• modulate_transfer()\n• play_audio()"]
+    end
+    
+    subgraph LISTEN_FLOW["Listen Path (_cmd_listen)"]
+        direction TB
+        LISTEN_PROF["get_profile()"]
+        LISTEN_STORE["MessageStore(save_dir)"]
+        LISTEN_CP["CheckpointStore.for_save_dir()\n(if OFDM)"]
+        LISTEN_ARQ{"args.arq && OFDM?"}
+        
+        LISTEN_ARQ_YES["FileTransferResponder\n• StreamingReceiver + CheckpointStore\n• Auto ACK/NACK on BURST_END\n• TX mute during RX"]
+        LISTEN_ARQ_NO["listen_microphone()\n• StreamingReceiver\n• on_event callback\n• on_level callback"]
+    end
+    
+    subgraph WAV_FLOW["WAV Paths"]
+        direction TB
+        ENC_V3["encode-wav (v3)\n• _build_transfer_chunks()\n• modulate_transfer()\n• write_wav()"]
+        ENC_V4["encode-wav (v4)\n• prepare_v4_file_transfer()\n• iter_encode_v4_file()\n• iter_modulate_v4()\n• write_wav_stream()"]
+        
+        DEC_V3["decode-wav (v3)\n• read_wav()\n• decode_audio_buffer()\n  (offline StreamingReceiver)"]
+        DEC_V4["decode-wav (v4)\n• decode_wav_stream()\n  (streaming, O(1) RAM)\n• CheckpointStore support"]
+    end
+    
+    subgraph CHAT_FLOW["Chat Path (_cmd_chat)"]
+        direction TB
+        CHAT_SESS["ChatSession(profile, name, passphrase)"]
+        CHAT_THREADS["Two threads:\n• RX worker (feed_audio)\n• TX main loop (input)"]
+        CHAT_RX["_rx_worker()\n• sounddevice InputStream\n• session.feed_audio()\n• Auto ACK on message\n• NACK retry on stall"]
+        CHAT_TX["Main loop:\n• input() → prepare_send()\n• transmit + wait ACK\n• Retry with backoff\n• TX mute + 0.4s cooldown"]
+    end
+    
+    subgraph TUI_FLOW["TUI Path (_cmd_tui)"]
+        direction TB
+        TUI_CONFIG["TuiConfig from args"]
+        TUI_RUN["run_tui(config)\n• Textual App\n• 3-zone dashboard\n• Settings sidebar (Ctrl+B)\n• Hot-switch profile/mode"]
+    end
+    
+    subgraph WEB_FLOW["Web Path (_cmd_web)"]
+        direction TB
+        WEB_APP["create_app(save_dir)\n• FastAPI + WebSocket\n• Static files (HTML/JS/CSS)"]
+        WEB_TLS["--https → ensure_self_signed_cert()"]
+        WEB_UVICORN["uvicorn.run()\n• Host/port from args"]
+    end
+    
+    subgraph TRANSFER_FLOW["Transfers Path (_cmd_transfers)"]
+        direction TB
+        XFER_CP["CheckpointStore.for_save_dir()"]
+        XFER_LIST["list_transfers()\n• Progress, missing chunks"]
+        XFER_RESUME["Resume command printed\nacoustic-modem send --chunks <spec>"]
+        XFER_PRUNE["prune_stale(older_than_days)"]
+        XFER_DELETE["delete_transfer(tid)"]
+    end
+    
+    %% Connections
+    MAIN --> PARSER
+    PARSER --> DEVICES
+    PARSER --> SEND
+    PARSER --> LISTEN
+    PARSER --> ENC_WAV
+    PARSER --> DEC_WAV
+    PARSER --> TRANSFERS
+    PARSER --> WEB
+    PARSER --> CHAT
+    PARSER --> TUI
+    
+    SEND --> SEND_PROF --> SEND_AMP --> SEND_BRANCH
+    SEND_BRANCH -->|yes, --arq| SEND_OFDM_ARQ
+    SEND_BRANCH -->|yes, no --arq, --file| SEND_OFDM_STREAM
+    SEND_BRANCH -->|yes, no --arq, text| SEND_OFDM_TEXT
+    SEND_BRANCH -->|no (FSK/MFSK)| SEND_V3
+    
+    LISTEN --> LISTEN_PROF --> LISTEN_STORE --> LISTEN_CP --> LISTEN_ARQ
+    LISTEN_ARQ -->|yes| LISTEN_ARQ_YES
+    LISTEN_ARQ -->|no| LISTEN_ARQ_NO
+    
+    ENC_WAV --> SEND_PROF --> SEND_AMP --> SEND_BRANCH
+    SEND_BRANCH -->|yes| ENC_V4
+    SEND_BRANCH -->|no| ENC_V3
+    
+    DEC_WAV --> LISTEN_PROF --> DEC_V3
+    DEC_WAV --> LISTEN_PROF --> DEC_V4
+    
+    CHAT --> CHAT_SESS --> CHAT_THREADS
+    CHAT_THREADS --> CHAT_RX
+    CHAT_THREADS --> CHAT_TX
+    
+    TUI --> TUI_CONFIG --> TUI_RUN
+    
+    WEB --> WEB_APP --> WEB_TLS --> WEB_UVICORN
+    
+    TRANSFERS --> XFER_CP --> XFER_LIST
+    XFER_LIST --> XFER_RESUME
+    XFER_CP --> XFER_PRUNE
+    XFER_CP --> XFER_DELETE
+    
+    classDef entry fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
+    classDef cmd fill:#e3f2fd,stroke:#1565c0;
+    classDef flow fill:#fff3e0,stroke:#ef6c00;
+    classDef branch fill:#fce4ec,stroke:#c2185b;
+    
+    class MAIN,PARSER entry;
+    class DEVICES,SEND,LISTEN,ENC_WAV,DEC_WAV,TRANSFERS,WEB,CHAT,TUI cmd;
+    class SEND_PROF,SEND_AMP,SEND_OFDM_ARQ,SEND_OFDM_STREAM,SEND_OFDM_TEXT,SEND_V3,
+          LISTEN_PROF,LISTEN_STORE,LISTEN_CP,LISTEN_ARQ_YES,LISTEN_ARQ_NO,
+          ENC_V3,ENC_V4,DEC_V3,DEC_V4,
+          CHAT_SESS,CHAT_THREADS,CHAT_RX,CHAT_TX,
+          TUI_CONFIG,TUI_RUN,
+          WEB_APP,WEB_TLS,WEB_UVICORN,
+          XFER_CP,XFER_LIST,XFER_RESUME,XFER_PRUNE,XFER_DELETE flow;
+    class SEND_BRANCH,LISTEN_ARQ branch;
+```

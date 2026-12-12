@@ -1,0 +1,122 @@
+```mermaid
+flowchart TD
+    %% ===============================
+    %% RECEIVE PATH DATA FLOW
+    %% ===============================
+    
+    subgraph INPUT["Audio Input"]
+        MIC["Microphone\n(sounddevice InputStream)"]
+        WAV_FILE["WAV File\n(read_wav / decode_wav_stream)"]
+        WEBSOCKET["WebSocket PCM\n(web/app.py)"]
+    end
+
+    subgraph FRONTEND["Frontend Processing"]
+        RESAMPLE["Auto-resample to 48 kHz\n(resample_poly)\nMono downmix"]
+        BANDPASS["apply_bandpass\n• Causal 4th-order Butterworth SOS\n• State (zi) preserved across chunks\n• DC removal"]
+        RMS["Live RMS dBFS\n20·log10(rms)\n→ UI level meter"]
+    end
+
+    subgraph STREAMING_RX["StreamingReceiver (Unified State Machine)"]
+        direction TB
+        
+        subgraph FSM["State Machine"]
+            LISTEN["LISTENING\n• Accumulate filtered buffer\n• Periodic chirp scan (detect_hop)\n• find_first=True for multi-chunk"]
+            HEADER_WAIT["HEADER_WAIT\n• Wait for header samples\n• Demodulate header\n• Validate version, CRC, indices"]
+            BODY_WAIT["BODY_WAIT\n• Wait for body samples\n• Demodulate body\n• RS decode + deinterleave\n• Verify/decrypt chunk\n• Assembler / CheckpointStore"]
+        end
+        
+        subgraph CHIRP_DET["Chirp Detection (Shared)"]
+            MATCH["FFT Matched Filter\n• fftconvolve(x, chirp_template[::-1])\n• Hilbert envelope |Hilbert(corr)|\n• Sliding L2 norm for AGC invariance"]
+            NORM["Normalized Envelope\nenv / local_norm\n• Ignore near-silent windows (<1% peak)"]
+            PEAK["Peak Detection\n• find_first: earliest ≥ threshold\n• else: global argmax\n• SNR = 20·log10(peak/median_floor)"]
+            THRESH{"SNR ≥ min_snr_db\n(11 dB) &\npeak ≥ threshold\n(0.16 default)?"}
+        end
+        
+        subgraph V3_PATH["Protocol v3 Path"]
+            DEMOD_HDR_V3["_demodulate_bytes_with_pos\n• Diversity combine (dual-tone)\n  or per-subband max (MFSK)\n• Clock-drift tracking (±1ms nudges)\n• Trim leading edge (reverb tail)\n• Hanning window"]
+            DECODE_HDR_V3["decode_header\n• RS(255,247) decode 18B header\n• Verify version=3, chunk indices"]
+            DEMOD_BODY_V3["_demodulate_bytes_with_pos\n• Same as header, body_len bytes"]
+            DECODE_BODY_V3["decode_chunk_body\n• Deinterleave (profile.depth)\n• RS decode balanced (profile.nsym)\n• Return plaintext + error count"]
+            ASSEMBLE["TransferAssembler.add_chunk\n• Deduplicate by transfer_id\n• Reassemble when all chunks received\n• _finalize_stream\n  - Decrypt (AES-GCM) or CRC32\n  - Decompress (zlib)\n  - Unpack envelope (SHA-256 verify)\n  - DecodedMessage"]
+        end
+        
+        subgraph V4_PATH["Protocol v4 Path"]
+            OFDM_HDR["demodulate_ofdm_header\n• Fine timing sync (xcorr training)\n• CFO/SFO estimation\n• Training channel estimation (H_init)\n• MRC QPSK header demod\n  (128 subcarriers × repetition)\n• OfdmFrameState init"]
+            DECODE_HDR_V4["decode_v4_header\n• RS(32,20) + CRC-16 verify\n• Parse: type, flags, tid, seq, total, body_len"]
+            OFDM_BODY["demodulate_ofdm_body\n• Per-symbol equalization\n  - Windowed-sinc SFO resampling\n  - Pilot CPE/SFO phase tracking\n  - CSI-weighted MMSE equalization\n  - SFO accumulation → integer slip\n• CSI-weighted soft Viterbi (if conv code)\n• Hard-decision QAM demap (if uncoded)"]
+            DECODE_BODY_V4["decode_v4_* based on packet_type\n• MANIFEST: decode_v4_manifest\n  - Decrypt Manifest (AAD=MANI)\n  - SessionCipher.from_salt()\n  - Record in CheckpointStore\n  - Decrypt pending encrypted chunks\n• DATA: decode_v4_data_chunk\n  - RS decode + deinterleave\n  - AES-GCM decrypt (deterministic nonce)\n    or CRC32 verify (AAD binds tid,idx,flags)\n  - Per-chunk decompress (marker byte)\n  - CheckpointStore.record_chunk\n  - If complete → finalize_transfer()\n• NACK_BITMAP: decode_v4_nack_bitmap\n• ACK/BURST_END: header-only"]
+            CHECKPOINT_FIN["CheckpointStore.finalize_transfer\n• Stream chunks 0..N-1 (O(1) RAM)\n• Decompress per chunk\n• SHA-256 incremental verify\n• Atomic .part → final rename\n• DecodedMessage + saved_path\n• Delete checkpoint rows"]
+        end
+    end
+
+    subgraph OUTPUT["Output & Events"]
+        EVENTS["ReceiverEvent Stream\n• sync: SyncResult (SNR, correlation)\n• header: FrameHeader / PacketHeaderV4\n• manifest: TransferManifest (v4)\n• chunk: ChunkProgress (progress, ETA)\n• message: DecodedMessage (text/file/chat)\n• ack/nack/burst_end: control\n• error: FramingError / DecryptionError"]
+        CALLBACK["on_event callback\n(CLI / TUI / Web / Chat)"]
+        STORE_SAVE["MessageStore.save\n• messages.jsonl (JSON Lines)\n• messages.txt (human readable)\n• files/ (binary files)"]
+        AUDIO_ACK["Auto TX ACK/NACK (if --arq)\n• FileTransferResponder\n• ChatSession.build_ack_waveform"]
+    end
+
+    %% Connections
+    MIC --> RESAMPLE
+    WAV_FILE --> RESAMPLE
+    WEBSOCKET --> RESAMPLE
+    RESAMPLE --> BANDPASS
+    BANDPASS --> RMS
+    BANDPASS --> LISTEN
+
+    LISTEN --> MATCH
+    MATCH --> NORM
+    NORM --> PEAK
+    PEAK --> THRESH
+    THRESH -->|yes| HEADER_WAIT
+    THRESH -->|no| LISTEN
+
+    HEADER_WAIT -->|v3| DEMOD_HDR_V3
+    HEADER_WAIT -->|v4| OFDM_HDR
+    
+    DEMOD_HDR_V3 --> DECODE_HDR_V3
+    DECODE_HDR_V3 -->|ACK/NACK| LISTEN
+    DECODE_HDR_V3 -->|DATA| BODY_WAIT
+    
+    OFDM_HDR --> DECODE_HDR_V4
+    DECODE_HDR_V4 -->|ACK/BURST_END/NACK| LISTEN
+    DECODE_HDR_V4 -->|MANIFEST/DATA| BODY_WAIT
+
+    BODY_WAIT -->|v3| DEMOD_BODY_V3
+    BODY_WAIT -->|v4| OFDM_BODY
+    
+    DEMOD_BODY_V3 --> DECODE_BODY_V3
+    DECODE_BODY_V3 --> ASSEMBLE
+    
+    OFDM_BODY --> DECODE_BODY_V4
+    DECODE_BODY_V4 -->|MANIFEST| CHECKPOINT_FIN
+    DECODE_BODY_V4 -->|DATA| CHECKPOINT_FIN
+    CHECKPOINT_FIN --> LISTEN
+
+    ASSEMBLE -->|complete| LISTEN
+    ASSEMBLE -->|incomplete| LISTEN
+
+    LISTEN --> EVENTS
+    HEADER_WAIT --> EVENTS
+    BODY_WAIT --> EVENTS
+    
+    EVENTS --> CALLBACK
+    EVENTS -->|message| STORE_SAVE
+    EVENTS -->|control| AUDIO_ACK
+
+    classDef input fill:#e8f5e9,stroke:#2e7d32;
+    classDef frontend fill:#e3f2fd,stroke:#1565c0;
+    classDef fsm fill:#bbdefb,stroke:#1565c0;
+    classDef chirp fill:#fff3e0,stroke:#ef6c00;
+    classDef v3 fill:#90caf9,stroke:#1565c0;
+    classDef v4 fill:#64b5f6,stroke:#1565c0;
+    classDef output fill:#f3e5f5,stroke:#7b1fa2;
+
+    class MIC,WAV_FILE,WEBSOCKET input;
+    class RESAMPLE,BANDPASS,RMS frontend;
+    class LISTEN,HEADER_WAIT,BODY_WAIT fsm;
+    class MATCH,NORM,PEAK,THRESH chirp;
+    class DEMOD_HDR_V3,DECODE_HDR_V3,DEMOD_BODY_V3,DECODE_BODY_V3,ASSEMBLE v3;
+    class OFDM_HDR,DECODE_HDR_V4,OFDM_BODY,DECODE_BODY_V4,CHECKPOINT_FIN v4;
+    class EVENTS,CALLBACK,STORE_SAVE,AUDIO_ACK output;
+```

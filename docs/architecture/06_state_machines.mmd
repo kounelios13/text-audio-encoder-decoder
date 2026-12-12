@@ -1,0 +1,135 @@
+```mermaid
+stateDiagram-v2
+    %% ===============================
+    %% STREAMINGRECEIVER STATE MACHINE
+    %% ===============================
+    
+    [*] --> LISTENING : StreamingReceiver.__init__
+    
+    state LISTENING {
+        [*] --> ACCUMULATE : feed(chunk)
+        ACCUMULATE --> SCAN_CHIRP : samples_since_scan ≥ detect_hop\nAND buffer ≥ min_scan_len
+        SCAN_CHIRP --> ACCUMULATE : No chirp detected
+        SCAN_CHIRP --> ALIGN_BUFFER : Chirp found (sync ≠ None)
+        ALIGN_BUFFER --> HEADER_WAIT : Buffer shifted to chirp start\ncurrent_sync set
+    }
+    
+    state HEADER_WAIT {
+        [*] --> WAIT_SAMPLES : Enter state
+        WAIT_SAMPLES --> DEMOD_HEADER : Buffer ≥ data_start + header_samples
+        DEMOD_HEADER --> HEADER_ERROR : DSPError / FramingError
+        HEADER_ERROR --> LISTENING : Reset (advance past chirp)
+        DEMOD_HEADER --> PROCESS_HEADER : Header bytes decoded
+        
+        state PROCESS_HEADER {
+            [*] --> DECODE_V3 : profile.phy == "fsk"
+            [*] --> DECODE_V4 : profile.phy == "ofdm"
+            
+            DECODE_V3 --> V3_ACK : header.is_ack && body_len == 0
+            V3_ACK --> EMIT_ACK : ReceiverEvent(kind="ack")
+            EMIT_ACK --> LISTENING : Reset
+            
+            DECODE_V3 --> V3_DATA : header.is_data
+            V3_DATA --> BODY_WAIT : current_header, body_start set
+            
+            DECODE_V4 --> V4_ACK : header.is_ack && body_len == 0
+            V4_ACK --> EMIT_V4_ACK : ReceiverEvent(kind="ack")
+            EMIT_V4_ACK --> LISTENING : Reset
+            
+            DECODE_V4 --> V4_BURST_END : header.is_burst_end && body_len == 0
+            V4_BURST_END --> EMIT_BURST_END : ReceiverEvent(kind="burst_end")
+            EMIT_BURST_END --> LISTENING : Reset
+            
+            DECODE_V4 --> V4_MANIFEST : header.is_manifest
+            DECODE_V4 --> V4_DATA : header.is_data
+            DECODE_V4 --> V4_NACK : header.is_nack
+            
+            V4_MANIFEST --> BODY_WAIT : current_header, ofdm_frame_state set
+            V4_DATA --> BODY_WAIT : current_header, ofdm_frame_state set
+            V4_NACK --> BODY_WAIT : current_header, ofdm_frame_state set
+        }
+    }
+    
+    state BODY_WAIT {
+        [*] --> WAIT_BODY_SAMPLES : Enter state
+        WAIT_BODY_SAMPLES --> DEMOD_BODY : Buffer ≥ required samples
+        
+        state DEMOD_BODY {
+            [*] --> DEMOD_V3 : profile.phy == "fsk"
+            [*] --> DEMOD_V4 : profile.phy == "ofdm"
+            
+            DEMOD_V3 --> V3_BODY_ERROR : DSPError / FramingError
+            V3_BODY_ERROR --> LISTENING : Reset
+            DEMOD_V3 --> V3_DECODE_BODY : Body bytes + tracked_end
+            V3_DECODE_BODY --> V3_DECODE_CHUNK : decode_chunk_body
+            V3_DECODE_CHUNK --> V3_ASSEMBLE : TransferAssembler.add_chunk
+            
+            V3_ASSEMBLE --> V3_INCOMPLETE : message is None
+            V3_INCOMPLETE --> EMIT_CHUNK : ReceiverEvent(kind="chunk")
+            EMIT_CHUNK --> LISTENING : Reset
+            
+            V3_ASSEMBLE --> V3_COMPLETE : message ≠ None
+            V3_COMPLETE --> EMIT_MSG : ReceiverEvent(kind="message")
+            EMIT_MSG --> LISTENING : Reset
+            
+            DEMOD_V4 --> V4_BODY_ERROR : DSPError / FramingError / DecryptionError
+            V4_BODY_ERROR --> LISTENING : Reset
+            DEMOD_V4 --> V4_DECODE_BODY : Body bytes + end_pos
+            
+            V4_DECODE_BODY --> V4_PROCESS_PKT : Switch on packet_type
+            
+            state V4_PROCESS_PKT {
+                [*] --> V4_MANIFEST_BODY : PKT_MANIFEST
+                [*] --> V4_DATA_BODY : PKT_DATA
+                [*] --> V4_NACK_BODY : PKT_NACK_BITMAP
+                
+                V4_MANIFEST_BODY --> V4_DEC_MANIFEST : decode_v4_manifest
+                V4_DEC_MANIFEST --> V4_RECORD_MANIFEST : CheckpointStore.record_manifest
+                V4_RECORD_MANIFEST --> V4_DECRYPT_PENDING : decrypt_pending_chunks
+                V4_DECRYPT_PENDING --> V4_EMIT_MANIFEST : ReceiverEvent(kind="manifest")
+                V4_EMIT_MANIFEST --> V4_CHECK_COMPLETE : is_complete(tid)?
+                V4_CHECK_COMPLETE --> V4_FINALIZE : Yes
+                V4_FINALIZE --> V4_EMIT_MSG : ReceiverEvent(kind="message")
+                V4_EMIT_MSG --> LISTENING : Reset + mark_v4_completed
+                V4_CHECK_COMPLETE --> LISTENING : No, Reset
+                
+                V4_DATA_BODY --> V4_DEC_DATA : decode_v4_data_chunk
+                V4_DEC_DATA --> V4_RECORD_CHUNK : CheckpointStore.record_chunk
+                V4_RECORD_CHUNK --> V4_EMIT_CHUNK : ReceiverEvent(kind="chunk")
+                V4_EMIT_CHUNK --> V4_CHECK_COMPLETE2 : is_complete(tid)?
+                V4_CHECK_COMPLETE2 --> V4_FINALIZE2 : Yes
+                V4_FINALIZE2 --> V4_EMIT_MSG2 : ReceiverEvent(kind="message")
+                V4_EMIT_MSG2 --> LISTENING : Reset + mark_v4_completed
+                V4_CHECK_COMPLETE2 --> LISTENING : No, Reset
+                
+                V4_NACK_BODY --> V4_DEC_NACK : decode_v4_nack_bitmap
+                V4_DEC_NACK --> V4_EMIT_NACK : ReceiverEvent(kind="nack")
+                V4_EMIT_NACK --> LISTENING : Reset
+            }
+        }
+    }
+    
+    LISTENING --> [*] : close() / shutdown
+
+    note right of LISTENING
+        Continuous causal bandpass filter
+        (SOS state preserved in _zi)
+        Live RMS dBFS computed per chunk
+    end note
+    
+    note right of HEADER_WAIT
+        v3: _demodulate_bytes_with_pos
+            (HEADER_ENCODED_LEN = 18B)
+        v4: demodulate_ofdm_header
+            (32B header, MRC QPSK)
+    end note
+    
+    note right of BODY_WAIT
+        v3: _demodulate_bytes_with_pos
+            (header.body_len bytes)
+            decode_chunk_body → assembler
+        v4: demodulate_ofdm_body
+            (header.body_len bytes)
+            decode_v4_* → CheckpointStore
+    end note
+```

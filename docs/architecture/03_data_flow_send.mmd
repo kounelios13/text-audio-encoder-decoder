@@ -1,0 +1,109 @@
+```mermaid
+flowchart TD
+    %% ===============================
+    %% SEND PATH DATA FLOW
+    %% ===============================
+    
+    subgraph INPUT["Input"]
+        TEXT["Text String\n(str)"]
+        FILE["File Path\n(Path)"]
+        BYTES["Raw Bytes\n(bytes)"]
+    end
+
+    subgraph PREP["Preparation & Framing"]
+        direction TB
+        
+        subgraph V3_PREP["Protocol v3 (≤64 KB)"]
+            ENV_V3["_pack_envelope\n• payload_type (text/file/chat)\n• filename (sanitized)\n• SHA-256 digest\n• raw payload"]
+            COMP_V3{"zlib.compress\nlevel=9\nsmaller?"}
+            ENC_V3["encrypt_bytes\n• scrypt → AES-256-GCM\n• salt(16)||nonce(12)||ct+tag"]
+            CRC_V3["CRC32 append\n(if not encrypted)"]
+            CHUNK_V3["encode_transfer\n• slice into chunk_size\n• _encode_single_chunk_frame\n  - RS encode body (balanced)\n  - Matrix interleave\n  - RS encode header (18B)\n  - header + body_interleaved"]
+        end
+        
+        subgraph V4_PREP["Protocol v4 (≤32 MB)"]
+            PROBE_V4["should_compress_file / sample\n• Magic header check\n• 32KB probe → zlib ratio < 0.95"]
+            MANIFEST["prepare_v4_file_transfer / encode_v4_bytes_transfer\n• Stream SHA-256 (O(1) RAM)\n• SessionCipher.create() if passphrase\n• TransferManifest (52B fixed + name)\n• encode_v4_manifest\n  - AES-GCM Manifest (AAD=MANI)\n  - RS+CRC16 header (32B)\n  - Interleave body"]
+            CHUNK_V4["iter_encode_v4_file / encode_v4_data_chunk\n• Read chunk from disk (seek + read)\n• Per-chunk zlib + 1B marker\n• AES-GCM chunk (deterministic nonce)\n  nonce = tid || chunk_idx || 0x44415441\n  AAD = 0x04 || flags || tid || chunk_idx\n• RS encode + interleave body\n• 32B header + body"]
+        end
+    end
+
+    subgraph MOD["Modulation (DSP)"]
+        direction TB
+        
+        subgraph FSK_MFSK_MOD["FSK / MFSK Modulation"]
+            CHIRP_TX["generate_chirp\n• Linear FM up-chirp\n• Fade envelope\n• amplitude scaling"]
+            SYM_MAP_V3["bytes_to_symbols / _bytes_to_mfsk_indices\n• MSB-first bit → symbol index\n• 2-FSK: 1 bit/sym, 4-FSK: 2 bits/sym\n• MFSK: N sub-bands × log2(tones) bits/sym"]
+            TONE_SYNTH["Tone synthesis\n• Precompute tone_bank (MFSK) or\ntone_table (2/4-FSK)\n• Schroeder phase (MFSK)\n• Fade envelope per symbol\n• Peak-normalize to amplitude"]
+            GAP_V3["Inter-chunk silence\n(profile.inter_chunk_silence_s)"]
+            REPEAT_V3["Repeat N times\n(profile.repeat)"]
+        end
+        
+        subgraph OFDM_MOD["OFDM Modulation"]
+            TRAIN_SYM["Antipodal BPSK training\n(+X, -X, ...)\n2 symbols default"]
+            HDR_QPSK["QPSK Header (128 subcarriers)\n• 32B header → 256 bits → 128 QPSK\n• MRC diversity: repeat across data bins\n• PRBS phase scrambling"]
+            BODY_QAM["QAM Body Symbols\n• Info bits → conv encode (K=5)\n• Bit interleave (deterministic perm)\n• Pad with PRBS (not zeros!)\n• Map to QPSK/16-QAM/64-QAM\n• PRBS scrambling per symbol"]
+            IFFT_CFR["Batch IFFT + CFR\n• irfft → time domain\n• Soft clip (σ=3.1–3.6)\n• OOB spectral zeroing\n• Overlap-add CP + raised-cosine taper\n• Fixed tx_scale for amplitude invariance"]
+            CHIRP_TX2["Linear FM chirp + guard"]
+            GAP_V4["Inter-frame gap\n(profile.ofdm.inter_frame_gap_s)"]
+        end
+    end
+
+    subgraph OUTPUT["Output"]
+        AUDIO_STREAM["play_audio_stream\n• sounddevice OutputStream\n• write float32 chunks\n• on_chunk_played callback"]
+        WAV_FILE["write_wav_stream\n• 16-bit PCM WAV\n• clip to [-1,1] → int16\n• O(1) RAM streaming"]
+        WAV_FULL["write_wav\n• Full waveform in memory"]
+    end
+
+    %% Connections - v3 path
+    TEXT --> ENV_V3
+    FILE --> ENV_V3
+    ENV_V3 --> COMP_V3
+    COMP_V3 -->|yes| ENC_V3
+    COMP_V3 -->|no| ENC_V3
+    BYTES --> ENV_V3
+    ENC_V3 --> CRC_V3
+    CRC_V3 --> CHUNK_V3
+    
+    CHUNK_V3 --> CHIRP_TX
+    CHUNK_V3 --> SYM_MAP_V3
+    SYM_MAP_V3 --> TONE_SYNTH
+    TONE_SYNTH --> GAP_V3
+    GAP_V3 --> REPEAT_V3
+    
+    REPEAT_V3 --> AUDIO_STREAM
+    REPEAT_V3 --> WAV_FILE
+    REPEAT_V3 --> WAV_FULL
+
+    %% Connections - v4 path
+    FILE --> PROBE_V4
+    BYTES --> PROBE_V4
+    PROBE_V4 --> MANIFEST
+    MANIFEST --> CHUNK_V4
+    
+    CHUNK_V4 --> TRAIN_SYM
+    CHUNK_V4 --> HDR_QPSK
+    CHUNK_V4 --> BODY_QAM
+    BODY_QAM --> IFFT_CFR
+    IFFT_CFR --> CHIRP_TX2
+    CHIRP_TX2 --> GAP_V4
+    GAP_V4 --> AUDIO_STREAM
+    GAP_V4 --> WAV_FILE
+
+    classDef input fill:#e8f5e9,stroke:#2e7d32;
+    classDef prep fill:#e3f2fd,stroke:#1565c0;
+    classDef v3 fill:#bbdefb,stroke:#1565c0;
+    classDef v4 fill:#90caf9,stroke:#1565c0;
+    classDef mod fill:#fff3e0,stroke:#ef6c00;
+    classDef fsk fill:#ffe0b2,stroke:#ef6c00;
+    classDef ofdm fill:#ffcc80,stroke:#ef6c00;
+    classDef output fill:#f3e5f5,stroke:#7b1fa2;
+
+    class TEXT,FILE,BYTES input;
+    class ENV_V3,COMP_V3,ENC_V3,CRC_V3,CHUNK_V3,PROBE_V4,MANIFEST,CHUNK_V4 prep;
+    class CHUNK_V3,CHIRP_TX,SYM_MAP_V3,TONE_SYNTH,GAP_V3,REPEAT_V3 v3;
+    class MANIFEST,CHUNK_V4,TRAIN_SYM,HDR_QPSK,BODY_QAM,IFFT_CFR,CHIRP_TX2,GAP_V4 v4;
+    class CHIRP_TX,SYM_MAP_V3,TONE_SYNTH,GAP_V3,REPEAT_V3 fsk;
+    class TRAIN_SYM,HDR_QPSK,BODY_QAM,IFFT_CFR,CHIRP_TX2,GAP_V4 ofdm;
+    class AUDIO_STREAM,WAV_FILE,WAV_FULL output;
+```
