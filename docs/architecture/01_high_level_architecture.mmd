@@ -1,0 +1,112 @@
+```mermaid
+flowchart TB
+    %% ===============================
+    %% HIGH-LEVEL SYSTEM ARCHITECTURE
+    %% ===============================
+    subgraph USER["User Interfaces"]
+        CLI["CLI (`acoustic-modem`)"]
+        TUI["Textual TUI Dashboard"]
+        WEB["FastAPI Web App (WebSocket + PCM)"]
+    end
+
+    subgraph CORE["Acoustic Modem Core Library (`src/acoustic_modem/`)"]
+        direction TB
+
+        subgraph PROTO["Protocol Layer"]
+            FRM_V3["framing.py\nProtocol v3 (≤64 KB)"]
+            FRM_V4["framing_v4.py\nProtocol v4 (≤32 MB)"]
+            CHK["checkpoints.py\nSQLite WAL Resumable"]
+            ARQ["file_arq.py\nSuperframe Windowed ARQ"]
+            CHT["chat.py\nHalf-Duplex Chat + Stop-&amp;-Wait"]
+        end
+
+        subgraph PHY["Physical Layer (DSP)"]
+            DSP["dsp.py\nBandpass, Chirp Sync, FSK/MFSK Mod/Demod"]
+            OFDM["ofdm.py\nReal-Baseband OFDM\n(QPSK/16-QAM/64-QAM, K=5 Viterbi)"]
+            FEC["fec.py\nReed-Solomon + Matrix Interleaving"]
+        end
+
+        subgraph CRYPTO["Security"]
+            CRY["crypto.py\nAES-256-GCM + scrypt KDF"]
+        end
+
+        subgraph IO["Audio I/O & Storage"]
+            AUDIO["audio_io.py\nsounddevice + Streaming WAV"]
+            STORE["storage.py\nMessageStore (JSONL + files/)"]
+        end
+
+        subgraph CONFIG["Configuration"]
+            PROF["profiles.py\n11 Audio Profiles (FSK/MFSK/OFDM)"]
+        end
+    end
+
+    subgraph EXTERNAL["External Dependencies"]
+        NP["NumPy / SciPy"]
+        RS["reedsolo"]
+        CRYPTO_LIB["cryptography"]
+        SD["sounddevice / PortAudio"]
+        FASTAPI["FastAPI / Uvicorn"]
+        TEXTUAL["Textual"]
+        SQLITE["sqlite3 (stdlib)"]
+    end
+
+    %% Connections
+    CLI --> PROTO
+    TUI --> PROTO
+    WEB --> PROTO
+
+    FRM_V3 --> FEC
+    FRM_V4 --> FEC
+    FRM_V4 --> CHK
+    FRM_V4 --> CRY
+    ARQ --> FRM_V4
+    ARQ --> CHK
+    CHT --> FRM_V3
+    CHT --> FRM_V4
+
+    DSP --> FRM_V3
+    DSP --> FRM_V4
+    OFDM --> FRM_V4
+    FEC --> FRM_V3
+    FEC --> FRM_V4
+
+    AUDIO --> DSP
+    AUDIO --> OFDM
+    AUDIO --> STORE
+
+    PROTO --> AUDIO
+    PROTO --> STORE
+
+    PROF -.-> DSP
+    PROF -.-> OFDM
+    PROF -.-> FRM_V3
+    PROF -.-> FRM_V4
+
+    %% External deps
+    DSP --> NP
+    OFDM --> NP
+    FEC --> RS
+    CRY --> CRYPTO_LIB
+    AUDIO --> SD
+    WEB --> FASTAPI
+    TUI --> TEXTUAL
+    CHK --> SQLITE
+
+    classDef user fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
+    classDef core fill:#e3f2fd,stroke:#1565c0,stroke-width:2px;
+    classDef proto fill:#bbdefb,stroke:#1565c0;
+    classDef phy fill:#fff3e0,stroke:#ef6c00;
+    classDef crypto fill:#fce4ec,stroke:#c2185b;
+    classDef io fill:#f3e5f5,stroke:#7b1fa2;
+    classDef config fill:#e8eaf6,stroke:#3949ab;
+    classDef ext fill:#f5f5f5,stroke:#757575,stroke-dasharray: 5 5;
+
+    class CLI,TUI,WEB user;
+    class CORE core;
+    class FRM_V3,FRM_V4,CHK,ARQ,CHT proto;
+    class DSP,OFDM,FEC phy;
+    class CRY crypto;
+    class AUDIO,STORE io;
+    class PROF config;
+    class NP,RS,CRYPTO_LIB,SD,FASTAPI,TEXTUAL,SQLITE ext;
+```

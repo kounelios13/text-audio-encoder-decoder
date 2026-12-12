@@ -1,0 +1,199 @@
+```mermaid
+stateDiagram-v2
+    %% ===============================
+    %% SUPERFRAME WINDOWED ARQ STATE MACHINES
+    %% ===============================
+    
+    %% ---------- SENDER: FileTransferSession.run_arq_transfer ----------
+    state "FileTransferSession (Sender)" as SENDER {
+        [*] --> INIT : run_arq_transfer()
+        INIT --> WINDOW_LOOP : for w_start in range(0, total, window_size)
+        
+        state WINDOW_LOOP {
+            [*] --> PREPARE_BURST : to_send = [w_start..w_end-1]\ninclude_manifest = True
+            
+            state RETRY_LOOP {
+                [*] --> TX_BURST : transmit_burst(iter_burst_waveforms)
+                TX_BURST --> RX_FEEDBACK : receive_feedback()
+                RX_FEEDBACK --> CHECK_ACK : Parse events
+                
+                CHECK_ACK --> WINDOW_ACKED : window_ack received
+                CHECK_ACK --> PROCESS_NACK : window_nack with missing_chunks
+                CHECK_ACK --> TIMEOUT : No feedback (timeout)
+                
+                WINDOW_ACKED --> NEXT_WINDOW : Break retry loop\nwindows_acked++
+                WINDOW_ACKED --> FINAL_DONE : ack.is_final == True\nfinal_acked = True
+                
+                PROCESS_NACK --> UPDATE_TO_SEND : to_send = missing_chunks\nretransmitted += len\ninclude_manifest = (0 in missing) or (w_start==0)
+                UPDATE_TO_SEND --> TX_BURST : Continue retry loop (attempt++)
+                
+                TIMEOUT --> RESEND : attempt < max_window_retries\nretransmitted += len\ninclude_manifest = True
+                RESEND --> TX_BURST : Continue retry loop
+                TIMEOUT --> WINDOW_FAILED : attempt == max_window_retries
+                WINDOW_FAILED --> NEXT_WINDOW : Move to next window (give up)
+            }
+            
+            NEXT_WINDOW --> WINDOW_LOOP : Next w_start
+            FINAL_DONE --> CLEANUP_PHASE : Break all loops
+        }
+        
+        state CLEANUP_PHASE {
+            [*] --> CLEANUP_LOOP : final_acked == False
+            CLEANUP_LOOP --> TX_FINAL_BURST : transmit_burst(window_start=0,\nfinal_burst=True,\nto_send=missing)
+            TX_FINAL_BURST --> RX_FINAL_FB : receive_feedback()
+            RX_FINAL_FB --> CHECK_FINAL_ACK : ack.is_final?
+            
+            CHECK_FINAL_ACK --> DONE : Yes → final_acked=True
+            CHECK_FINAL_ACK --> PROCESS_FINAL_NACK : NACK with missing
+            PROCESS_FINAL_NACK --> UPDATE_FINAL_TO_SEND : to_send = missing\nretransmitted += len
+            UPDATE_FINAL_TO_SEND --> CLEANUP_LOOP : Continue (round++)
+            CHECK_FINAL_ACK --> RETRY_EMPTY : Timeout, no NACK
+            RETRY_EMPTY --> UPDATE_FINAL_EMPTY : to_send = []
+            UPDATE_FINAL_EMPTY --> CLEANUP_LOOP : Continue (round++)
+        }
+        
+        DONE --> RETURN_RESULT : ArqTransferResult(\ndelivered=final_acked,\nretransmitted_chunks,\nwindows_acked,\nfinal_ack_received\n)
+    }
+    
+    %% ---------- RESPONDER: FileTransferResponder.feed_audio ----------
+    state "FileTransferResponder (Receiver)" as RESPONDER {
+        [*] --> IDLE : feed_audio(chunk)
+        IDLE --> PROCESS_RX : StreamingReceiver.feed(chunk)
+        PROCESS_RX --> HANDLE_EVENTS : _handle_events(rx_events)
+        
+        state HANDLE_EVENTS {
+            [*] --> SWITCH_EVENT : For each event
+            
+            SWITCH_EVENT --> EV_MANIFEST : kind == "manifest"
+            EV_MANIFEST --> EMIT_MANIFEST : ArqEvent(kind="manifest")
+            EMIT_MANIFEST --> IDLE
+            
+            SWITCH_EVENT --> EV_CHUNK : kind == "chunk"
+            EV_CHUNK --> EMIT_CHUNK : ArqEvent(kind="chunk")
+            EMIT_CHUNK --> IDLE
+            
+            SWITCH_EVENT --> EV_COMPLETE : kind == "message"
+            EV_COMPLETE --> MARK_COMPLETED : _completed[tid] = total_chunks
+            MARK_COMPLETED --> EMIT_COMPLETE : ArqEvent(kind="complete")
+            EMIT_COMPLETE --> IDLE
+            
+            SWITCH_EVENT --> EV_BURST_END : kind == "burst_end"
+            EV_BURST_END --> PROCESS_BURST_END : Parse header
+            
+            state PROCESS_BURST_END {
+                [*] --> CHECK_COMPLETED : tid in _completed?
+                CHECK_COMPLETED --> SEND_FINAL_ACK : Yes
+                SEND_FINAL_ACK --> TX_ACK_FINAL : _build_ack_wave(final=True)
+                TX_ACK_FINAL --> EMIT_TX_ACK : ArqEvent(kind="tx_audio", tx_reason="ack_final")
+                EMIT_TX_ACK --> IDLE
+                
+                CHECK_COMPLETED --> CHECK_MANIFEST : No
+                CHECK_MANIFEST --> HAS_MANIFEST : cp.manifest_received?
+                
+                HAS_MANIFEST --> CHECK_MISSING_ALL : cp_store.missing_chunks(tid)
+                CHECK_MISSING_ALL --> NO_MISSING : missing_all empty?
+                NO_MISSING --> SEND_FINAL_ACK2 : Yes
+                SEND_FINAL_ACK2 --> TX_ACK_FINAL2 : _build_ack_wave(final=True)
+                TX_ACK_FINAL2 --> EMIT_TX_ACK2 : ArqEvent(tx_reason="ack_final")
+                EMIT_TX_ACK2 --> IDLE
+                
+                NO_MISSING --> FIND_WINDOW : No missing_all[0]
+                FIND_WINDOW --> CALC_NACK_WINDOW : n_start = (first_m // ws) * ws
+                CALC_NACK_WINDOW --> SEND_WINDOW_NACK : _build_nack_wave(window=n_start)
+                SEND_WINDOW_NACK --> EMIT_TX_NACK : ArqEvent(tx_reason="nack_bitmap")
+                EMIT_TX_NACK --> IDLE
+                
+                HAS_MANIFEST --> NO_MANIFEST : Manifest missing
+                NO_MANIFEST --> REQUEST_MANIFEST_WINDOW : w_len = min(ws, total)
+                REQUEST_MANIFEST_WINDOW --> SEND_NACK_CHUNK0 : missing = [0..w_len-1]
+                SEND_NACK_CHUNK0 --> EMIT_TX_NACK2 : ArqEvent(tx_reason="nack_bitmap")
+                EMIT_TX_NACK2 --> IDLE
+                
+                CHECK_COMPLETED --> REGULAR_WINDOW : Not is_final
+                REGULAR_WINDOW --> CALC_WINDOW_RANGE : w_end = min(total, w_start+ws)
+                CALC_WINDOW_RANGE --> CHECK_CP : cp exists?
+                CHECK_CP --> MISSING_FROM_CP : cp_store.missing_in_range
+                CHECK_CP --> ALL_MISSING : cp is None → missing = [w_start..w_end-1]
+                
+                MISSING_FROM_CP --> CHECK_MISSING_EMPTY : missing empty && manifest_received?
+                ALL_MISSING --> CHECK_MISSING_EMPTY
+                CHECK_MISSING_EMPTY --> SEND_WINDOW_ACK : Yes → _build_ack_wave(final=False)
+                SEND_WINDOW_ACK --> EMIT_TX_WINDOW_ACK : ArqEvent(tx_reason="ack_window")
+                EMIT_TX_WINDOW_ACK --> IDLE
+                
+                CHECK_MISSING_EMPTY --> SEND_WINDOW_NACK2 : No
+                SEND_WINDOW_NACK2 --> FIX_MISSING : if missing empty → missing=[w_start]
+                FIX_MISSING --> EMIT_TX_WINDOW_NACK : ArqEvent(tx_reason="nack_bitmap")
+                EMIT_TX_WINDOW_NACK --> IDLE
+            }
+            
+            SWITCH_EVENT --> EV_ERROR : kind == "error"
+            EV_ERROR --> EMIT_ERROR : ArqEvent(kind="error")
+            EMIT_ERROR --> IDLE
+        }
+    }
+    
+    %% ---------- CHAT: Stop-and-Wait ARQ ----------
+    state "ChatSession (Half-Duplex Stop-and-Wait)" as CHAT {
+        [*] --> IDLE_CHAT : ChatSession created
+        IDLE_CHAT --> PREPARE_SEND : prepare_send(text)
+        PREPARE_SEND --> TX_MESSAGE : modulate_transfer(chunks)
+        TX_MESSAGE --> WAIT_ACK : transmit + reverb cooldown
+        
+        state RETRY_CHAT {
+            WAIT_ACK --> CHECK_ACK_RECEIVED : feed_audio → ChatEvent(kind="ack")
+            CHECK_ACK_RECEIVED --> DELIVERED : is_delivered(tid) or ev.kind=="ack"
+            DELIVERED --> EMIT_DELIVERED : ChatEvent(kind="status", status="delivered")
+            EMIT_DELIVERED --> IDLE_CHAT
+            
+            WAIT_ACK --> CHECK_NACK : ev.kind == "nack"
+            CHECK_NACK --> BUILD_RETRY : build_retry_waveform(missing_chunks)
+            BUILD_RETRY --> TX_RETRY : transmit retry waveform
+            TX_RETRY --> WAIT_ACK : attempt++
+            
+            WAIT_ACK --> CHECK_TIMEOUT : ack_timeout elapsed
+            CHECK_TIMEOUT --> BUILD_RETRY2 : attempt ≤ max_retries
+            BUILD_RETRY2 --> TX_RETRY2 : transmit full/retry waveform
+            TX_RETRY2 --> WAIT_ACK : attempt++
+            
+            CHECK_TIMEOUT --> UNCONFIRMED : attempt > max_retries
+            UNCONFIRMED --> EMIT_UNCONFIRMED : ChatEvent(status="unconfirmed")
+            EMIT_UNCONFIRMED --> IDLE_CHAT
+        }
+        
+        IDLE_CHAT --> RX_INCOMING : feed_audio → message received
+        RX_INCOMING --> EMIT_INCOMING : ChatEvent(kind="incoming")
+        EMIT_INCOMING --> SEND_AUTO_ACK : build_ack_waveform(tid)
+        SEND_AUTO_ACK --> TX_ACK_CHAT : transmit ACK
+        TX_ACK_CHAT --> IDLE_CHAT
+        
+        IDLE_CHAT --> CHECK_STALLED : check_stalled_transfers()
+        CHECK_STALLED --> SEND_NACK_STALLED : build_nack_waveform(missing)
+        SEND_NACK_STALLED --> TX_NACK_CHAT : transmit NACK
+        TX_NACK_CHAT --> IDLE_CHAT
+    }
+    
+    note right of SENDER
+        Superframe window = profile.ofdm.superframe_chunks
+        (32 for air, 64 for cable)
+        Manifest sent upfront + every window
+        PKT_BURST_END marks window boundary
+        Responder replies ACK or bitmap NACK
+    end note
+    
+    note right of RESPONDER
+        Triggered by PKT_BURST_END from sender
+        Checks CheckpointStore for missing chunks
+        Sends ACK (window complete) or
+        PKT_NACK_BITMAP (compact bitmap)
+        Auto finalizes when all chunks received
+    end note
+    
+    note right of CHAT
+        Half-duplex: TX mutes RX for 0.4s
+        Stop-and-Wait: one message at a time
+        Compact header-only ACK (18B v3, 32B v4)
+        Selective NACK for missing chunks
+        Auto-retry with exponential backoff
+    end note
+```

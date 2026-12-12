@@ -1,0 +1,115 @@
+```mermaid
+flowchart TB
+    %% ===============================
+    %% PROTOCOL STACK LAYERS
+    %% ===============================
+    
+    subgraph APP["Application Layer"]
+        direction TB
+        SEND["send / encode-wav\n(text, files ≤32 MB)"]
+        LISTEN["listen / decode-wav\n(continuous RX)"]
+        CHAT_APP["chat (half-duplex)"]
+        TUI_APP["tui (dashboard)"]
+        WEB_APP["web (3-tab UI)"]
+        XFER["transfers (checkpoint mgr)"]
+    end
+
+    subgraph TRANSPORT["Transport / Session Layer"]
+        direction TB
+        FRM_V3["Protocol v3 Framing\n(encode_transfer / decode_frame)\n• Unified chunked transfers ≤64 KB\n• 16-bit transfer_id, chunk_idx\n• AES-256-GCM (whole stream)\n• zlib compression\n• RS(255,255-nsym) + matrix interleave"]
+        
+        FRM_V4["Protocol v4 Framing\n(encode_v4_* / decode_v4_*)\n• 32-bit transfer_id, seq_index\n• Upfront Manifest (PKT_MANIFEST)\n• Per-chunk AES-256-GCM AEAD\n• Deterministic nonce & AAD\n• Per-chunk zlib + smart probe\n• Compact bitmap NACKs (PKT_NACK_BITMAP)\n• Superframe windows (32–64 chunks)\n• PKT_ACK / PKT_BURST_END"]
+        
+        ARQ_SESS["FileTransferSession (Sender)\n• Windowed ARQ state machine\n• Retransmit missing chunks per NACK\n• Final cleanup pass for FLAG_FINAL ACK"]
+        ARQ_RESP["FileTransferResponder (RX)\n• Auto ACK / bitmap NACK on BURST_END\n• SQLite WAL checkpoint persistence"]
+        CHAT_SESS["ChatSession\n• Stop-and-Wait ARQ (v3/v4)\n• Auto ACK on delivery\n• Selective NACK retry\n• Half-duplex with TX mute + reverb cooldown"]
+    end
+
+    subgraph PHY["Physical Layer"]
+        direction TB
+        
+        subgraph FSK_MFSK["FSK / MFSK (Protocol v3)"]
+            MOD_V3["modulate_frame / modulate_transfer\n• Linear FM chirp sync (profile.chirp_hz)\n• Dual-tone 2-FSK / 4-FSK (frequency diversity)\n• Parallel MFSK (6×16 or 12×16 sub-bands)\n• Symbol + guard + fade envelope\n• Schroeder phase for PAPR reduction"]
+            DEMOD_V3["_demodulate_bytes_with_pos\n• Bandpass → Hilbert matched-filter chirp detect\n• Clock-drift tracking (±2 ms nudges)\n• Diversity combining (dual-tone) or\n  per-subband energy max (MFSK)\n• Deinterleave → RS decode balanced"]
+        end
+        
+        subgraph OFDM_PHY["OFDM (Protocol v4)"]
+            MOD_V4["modulate_ofdm_frame / _synthesize_ofdm_symbols\n• Real-baseband irfft (N=1024/4096)\n• Antipodal BPSK training (2 sym)\n• QPSK header w/ MRC diversity (128 subcarriers)\n• QAM body: QPSK/16-QAM/64-QAM\n• K=5 conv code (1/2, 2/3) + bit interleave\n• PRBS phase scrambling per symbol\n• CFR clip + OOB zeroing + raised-cosine taper"]
+            DEMOD_V4["demodulate_ofdm_header / demodulate_ofdm_body\n• Fine timing sync (xcorr training)\n• CFO/SFO estimation & resampling (±500 ppm)\n• Pilot-based channel tracking (CPE + slope)\n• CSI-weighted MRC header + soft Viterbi body\n• Windowed-sinc fractional resampling"]
+        end
+        
+        FILTER["design_bandpass / apply_bandpass\n• Causal 4th-order Butterworth SOS\n• State preserved across chunks"]
+        CHIRP["generate_chirp / detect_chirp\n• Linear FM up-chirp template\n• Normalized FFT matched filter\n• Hilbert envelope → gain/phase invariant\n• Sliding L2 norm for AGC invariance"]
+    end
+
+    subgraph CRYPTO_FEC["Crypto & FEC (Cross-layer)"]
+        FEC_LIB["fec.py / reedsolo\n• RSCodec(nsym) per profile\n• Balanced codewords (equalize burst tolerance)\n• Matrix interleave (depth per profile)"]
+        CRYPTO_LIB["crypto.py / cryptography\n• scrypt(N=2¹⁴,r=8,p=1) → 32-byte key\n• AES-256-GCM (12-byte nonce, 16-byte tag)\n• v3: whole-stream encrypt + CRC32\n• v4: SessionCipher per transfer\n  - Manifest: encrypt_manifest (AAD=MANI)\n  - Chunks: encrypt_chunk (deterministic nonce)\n  - AAD binds: version, flags, tid, chunk_idx"]
+    end
+
+    subgraph IO_LAYER["I/O & Storage"]
+        AUDIO_IO["audio_io.py\n• play_audio / play_audio_stream (blocking/streaming)\n• listen_microphone (callback + queue)\n• write_wav / write_wav_stream (O(1) RAM)\n• read_wav (auto-resample, mono downmix)\n• decode_wav_stream (streaming file decode)\n• StreamingReceiver (unified state machine)\n  - FSK/MFSK: HEADER_WAIT → BODY_WAIT\n  - OFDM: LISTENING → HEADER_WAIT → BODY_WAIT"]
+        STORAGE["storage.py\n• MessageStore: messages.jsonl, messages.txt, files/\n• SHA-256 verified on finalize\n• Atomic .part → final rename"]
+        CHECKPOINTS["checkpoints.py\n• SQLite WAL (PRAGMA journal_mode=WAL)\n• Tables: transfers, chunks\n• Encrypted chunks buffered raw → decrypt on Manifest\n• Constant-memory streaming finalize_transfer()\n• Prune stale (>7 days default)"]
+    end
+
+    %% Connections
+    SEND --> FRM_V3
+    SEND --> FRM_V4
+    LISTEN --> FRM_V3
+    LISTEN --> FRM_V4
+    CHAT_APP --> CHAT_SESS
+    TUI_APP --> CHAT_SESS
+    TUI_APP --> AUDIO_IO
+    WEB_APP --> CHAT_SESS
+    WEB_APP --> AUDIO_IO
+    WEB_APP --> STORAGE
+    XFER --> CHECKPOINTS
+
+    FRM_V3 --> MOD_V3
+    FRM_V3 --> DEMOD_V3
+    FRM_V4 --> MOD_V4
+    FRM_V4 --> DEMOD_V4
+    FRM_V4 --> CHK
+    ARQ_SESS --> FRM_V4
+    ARQ_RESP --> FRM_V4
+    CHAT_SESS --> FRM_V3
+    CHAT_SESS --> FRM_V4
+
+    MOD_V3 --> FILTER
+    MOD_V3 --> CHIRP
+    DEMOD_V3 --> FILTER
+    DEMOD_V3 --> CHIRP
+    MOD_V4 --> FILTER
+    MOD_V4 --> CHIRP
+    DEMOD_V4 --> FILTER
+    DEMOD_V4 --> CHIRP
+
+    FRM_V3 --> FEC_LIB
+    FRM_V4 --> FEC_LIB
+    FRM_V3 --> CRYPTO_LIB
+    FRM_V4 --> CRYPTO_LIB
+
+    AUDIO_IO --> MOD_V3
+    AUDIO_IO --> MOD_V4
+    AUDIO_IO --> DEMOD_V3
+    AUDIO_IO --> DEMOD_V4
+    AUDIO_IO --> STORAGE
+    AUDIO_IO --> CHECKPOINTS
+
+    classDef app fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px;
+    classDef transport fill:#e3f2fd,stroke:#1565c0;
+    classDef phy_fsk fill:#fff3e0,stroke:#ef6c00;
+    classDef phy_ofdm fill:#ffe0b2,stroke:#ef6c00;
+    classDef phy_common fill:#fff8e1,stroke:#f57f17;
+    classDef crypto_fec fill:#fce4ec,stroke:#c2185b;
+    classDef io fill:#f3e5f5,stroke:#7b1fa2;
+
+    class SEND,LISTEN,CHAT_APP,TUI_APP,WEB_APP,XFER app;
+    class FRM_V3,FRM_V4,ARQ_SESS,ARQ_RESP,CHAT_SESS transport;
+    class MOD_V3,DEMOD_V3 phy_fsk;
+    class MOD_V4,DEMOD_V4 phy_ofdm;
+    class FILTER,CHIRP phy_common;
+    class FEC_LIB,CRYPTO_LIB crypto_fec;
+    class AUDIO_IO,STORAGE,CHECKPOINTS io;
+```
