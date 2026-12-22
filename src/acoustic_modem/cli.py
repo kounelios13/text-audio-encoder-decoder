@@ -831,6 +831,53 @@ def _cmd_web(args: argparse.Namespace) -> int:
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
+    from .profiles import PROFILES
+
+    def _print_profiles() -> None:
+        print("Available profiles:")
+        for name in sorted(PROFILES):
+            p = PROFILES[name]
+            marker = " (current)" if name == profile.name else ""
+            print(f"  {name}{marker} — {p.description}")
+
+    def _handle_command(line: str) -> bool:
+        """Handle chat commands. Returns True if command was handled."""
+        nonlocal profile, session, ack_timeout, _restart_rx
+        parts = line.split()
+        cmd = parts[0].lower()
+        if cmd == "/profile" or cmd == "/switch":
+            if len(parts) < 2:
+                print("Usage: /profile <name>  or  /switch <name>")
+                _print_profiles()
+                return True
+            new_name = parts[1]
+            if new_name not in PROFILES:
+                print(f"Unknown profile '{new_name}'.")
+                _print_profiles()
+                return True
+            if new_name == profile.name:
+                print(f"Already using profile '{profile.name}'.")
+                return True
+            profile = get_profile(new_name)
+            ack_timeout = args.ack_timeout or profile.ack_timeout_s
+            session = ChatSession(
+                profile=profile,
+                sender_name=args.name,
+                passphrase=args.passphrase,
+                amplitude=amplitude,
+                max_retries=args.max_retries,
+                sync_threshold=args.threshold,
+            )
+            print(f"Switched to profile: {profile.name}")
+            _restart_rx = True
+            return True
+        if cmd == "/profiles":
+            _print_profiles()
+            return True
+        if cmd in ("/quit", "/exit"):
+            return "quit"
+        return False
+
     profile = get_profile(args.profile)
     amplitude = _validate_amplitude(args.amplitude)
     store = None if args.no_save else MessageStore(args.save_dir)
@@ -853,6 +900,8 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     tx_lock = threading.Lock()
     ack_events: dict[int, threading.Event] = {}
     audio_q: queue.Queue = queue.Queue()
+    _restart_rx = False
+    _rx_thread: threading.Thread | None = None
 
     def _transmit(waveform, label: str) -> None:
         with tx_lock:
@@ -869,6 +918,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         audio_q.put(indata[:, 0].copy())
 
     def _rx_worker() -> None:
+        nonlocal _restart_rx, session, profile, ack_timeout
         warmup = int(round(0.25 * profile.sample_rate))
         with sd.InputStream(
             samplerate=profile.sample_rate,
@@ -880,6 +930,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             callback=_mic_cb,
         ):
             while not stop_event.is_set():
+                if _restart_rx:
+                    # Profile was switched; re-create stream with new sample rate
+                    _restart_rx = False
+                    break
                 try:
                     chunk = audio_q.get(timeout=0.1)
                 except queue.Empty:
@@ -922,7 +976,8 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         f"Acoustic Modem v3 Chat — you={session.sender_name} | "
         f"profile={profile.name} | encrypted={'yes' if args.passphrase else 'no'}"
     )
-    print("Type a message and press Enter to transmit. Press Ctrl+C or /quit to exit.\n")
+    print("Commands: /profile <name>, /switch <name>, /profiles, /quit, /exit")
+    print("Type a message and press Enter to transmit.\n")
 
     rx_thread = threading.Thread(target=_rx_worker, daemon=True)
     rx_thread.start()
@@ -935,8 +990,22 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 break
             if not line:
                 continue
-            if line in ("/quit", "/exit"):
+            cmd_result = _handle_command(line)
+            if cmd_result == "quit":
                 break
+            if cmd_result:
+                # Command handled (profile switch); restart RX worker if needed
+                if _restart_rx:
+                    # Wait for old RX thread to exit
+                    rx_thread.join(timeout=2.0)
+                    # Start new RX thread with updated profile/sample_rate
+                    _rx_thread = rx_thread
+                    rx_thread = threading.Thread(target=_rx_worker, daemon=True)
+                    rx_thread.start()
+                    # Update ack_timeout in case profile changed
+                    ack_timeout = args.ack_timeout or profile.ack_timeout_s
+                    print(f"  [Profile switched to {profile.name}; listening restarted]")
+                continue
 
             wait_start = time.monotonic()
             while session.is_channel_busy and time.monotonic() - wait_start < 10.0:
@@ -975,7 +1044,8 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         pass
     finally:
         stop_event.set()
-        rx_thread.join(timeout=2.0)
+        if rx_thread is not None:
+            rx_thread.join(timeout=2.0)
         print("\nChat stopped.")
     return 0
 
